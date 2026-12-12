@@ -1,1 +1,4 @@
 bazel-*
+
+# Written again by every run of the io-intensive consumers.
+updates.log

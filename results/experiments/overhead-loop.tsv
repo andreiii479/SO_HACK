@@ -1,0 +1,41 @@
+# Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic, 4 CPUs, 2026-12-12, programs on CPUs 1 and 2
+nothing	43.6
+the observer, on another process	79.9
+the observer	167.9
+strace -c	32995.6
+nothing	43.6
+the observer, on another process	80.2
+the observer	168.5
+strace -c	33119.4
+nothing	43.9
+the observer, on another process	80.5
+the observer	168.6
+strace -c	33106.5
+nothing	43.6
+the observer, on another process	80.5
+the observer	167.7
+strace -c	33173.7
+nothing	43.7
+the observer, on another process	81.2
+the observer	168.1
+strace -c	33088.2
+nothing	43.7
+the observer, on another process	80.3
+the observer	168.0
+strace -c	33145.8
+nothing	43.9
+the observer, on another process	81.8
+the observer	167.8
+strace -c	33158.9
+nothing	43.7
+the observer, on another process	80.8
+the observer	167.8
+strace -c	33221.1
+nothing	43.6
+the observer, on another process	80.7
+the observer	169.0
+strace -c	33138.8
+nothing	43.5
+the observer, on another process	81.2
+the observer	168.0
+strace -c	33195.3

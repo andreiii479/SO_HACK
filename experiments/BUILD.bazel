@@ -1,0 +1,21 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+cc_binary(
+    name = "syscall-loop",
+    srcs = ["syscall-loop.c"],
+)
+
+# Loaded with LD_PRELOAD by bursts.sh.
+cc_binary(
+    name = "libpace.so",
+    srcs = ["pace.c"],
+    linkopts = ["-ldl"],
+    linkshared = True,
+)
+
+# Loaded with LD_PRELOAD by fsync.sh.
+cc_binary(
+    name = "libskip-fsync.so",
+    srcs = ["skip-fsync.c"],
+    linkshared = True,
+)
