@@ -50,6 +50,14 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return 4;
 }
 
+static __always_inline __u32 syscall_slot(__u64 id)
+{
+	/* Invalid (negative) numbers also end up here, as huge unsigned ones. */
+	if (id >= SYSCALL_OTHER)
+		return SYSCALL_OTHER;
+	return id;
+}
+
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(void *ctx)
 {
@@ -86,9 +94,11 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	 *  - increment errors if ctx->ret < 0
 	 */
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_entry *entry;
 	struct syscall_stats *s;
 	__u64 *start;
 	__u64 duration;
+	__u32 bucket;
 
 	if (!is_target(pid_tgid))
 		return 0;
@@ -109,7 +119,16 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	duration = bpf_ktime_get_ns() - *start;
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
-	s->duration_hist[duration_bucket(duration)]++;
+	bucket = duration_bucket(duration);
+	entry = &s->by_syscall[syscall_slot(ctx->id)];
+
+	s->duration_hist[bucket]++;
+	entry->duration_hist[bucket]++;
+	entry->total_ns += duration;
+	if (ctx->ret < 0) {
+		s->errors++;
+		entry->errors++;
+	}
 
 	return 0;
 }

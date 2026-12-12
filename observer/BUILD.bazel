@@ -40,6 +40,24 @@ cc_library(
     includes = ["."],
 )
 
+# One `[__NR_read] = "read",` line per syscall, so the names always match the
+# architecture we build on. __NR_syscalls and __NR_arch_specific_syscall are not
+# syscalls.
+genrule(
+    name = "syscall_names_inc",
+    outs = ["syscall_names.inc"],
+    cmd = "echo '#include <sys/syscall.h>' | clang -E -dM - | " +
+          "grep -vE '__NR_(syscalls|arch_specific_syscall) ' | " +
+          "sed -nE 's/^#define __NR_([a-z0-9_]+) .*/[__NR_\\1] = \"\\1\",/p' | " +
+          "sort > $@",
+)
+
+cc_library(
+    name = "syscall_names",
+    hdrs = [":syscall_names_inc"],
+    includes = ["."],
+)
+
 cc_binary(
     name = "observer",
     srcs = [
@@ -51,5 +69,8 @@ cc_binary(
         "-Wextra",
     ],
     linkopts = ["-lbpf"],
-    deps = [":observer_skel"],
+    deps = [
+        ":observer_skel",
+        ":syscall_names",
+    ],
 )
