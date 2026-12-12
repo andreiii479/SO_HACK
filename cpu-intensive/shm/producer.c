@@ -39,10 +39,10 @@ int main(void)
 
 	pthread_mutexattr_t attr;
 
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
-    pthread_mutex_init(&cb->mutex, &attr);
-    pthread_mutexattr_destroy(&attr);
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+	pthread_mutex_init(&cb->mutex, &attr);
+	pthread_mutexattr_destroy(&attr);
 
 	for (uint32_t i = 0; i < MAX_VALUES_PRODUCED; ++i) {
 		uint32_t computed = collatz_cpu_work(i);
