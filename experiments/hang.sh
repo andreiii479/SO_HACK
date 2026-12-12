@@ -1,7 +1,7 @@
 #!/bin/bash
 # Usage: ./experiments/hang.sh [ATTEMPTS]
-# Captures the bug in the original cpu-intensive shm producer (REPORT.md, section
-# 8). Takes the original file from Git, adds CPU load, and repeats until a process
+# Captures the bug in the original cpu-intensive shm producer (DETAILS.md, section
+# 5). Takes the original file from Git, adds CPU load, and repeats until a process
 # hangs. A crash is also possible, and is counted separately.
 # Output: results/experiments/hang.json, the capture of the process that hung
 

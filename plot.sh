@@ -1,7 +1,10 @@
 #!/bin/bash
-# Draw the charts for REPORT.md from results/*.json.
+# Draw the charts from the results.
 #
-# Usage:  ./plot.sh
+# Usage:  ./plot.sh [RESULTS PLOTS]
+#         The folders to read and to write: results and plots by default. The
+#         charts in REPORT.md are in submission/plots, made from
+#         submission/results.
 # Needs:  jq, gnuplot (sudo apt install jq gnuplot-nox)
 # Output: plots/calls-vs-time.png  one run: which syscalls are frequent, which slow
 #         plots/syscall-time.png   io-intensive: time spent in each kind of syscall
@@ -10,6 +13,8 @@
 #         plots/competitor.png     experiments/competitor.sh: the median run of each
 #                                  condition
 #         plots/bursts.png         experiments/bursts.sh: latency of each update
+#         plots/hang.png           experiments/hang.sh: the last 30 seconds of the
+#                                  process that hung
 #
 # Missing or unusable result files are skipped with a message.
 
@@ -22,9 +27,9 @@ for tool in jq gnuplot; do
 	}
 done
 
-root=$(cd "$(dirname "$0")" && pwd)
-results=$root/results
-plots=$root/plots
+cd "$(dirname "$0")"
+results=${1:-results}
+plots=${2:-plots}
 mkdir -p "$plots"
 
 tmp=$(mktemp -d)
@@ -72,7 +77,7 @@ draw() {
 		EOF
 		cat
 	} | gnuplot
-	echo "plots/$1"
+	echo "$plots/$1"
 }
 
 # Chart 1: the share of calls and the share of time of each syscall in one run.
@@ -142,7 +147,7 @@ plot_syscall_time() {
 				continue
 			fi
 
-			# accept is left out: it only waits for run.sh to start
+			# accept is left out: it only waits for run-one.sh to start
 			# the consumer.
 			# Columns: row, start, end, kind (1-4), in seconds
 			jq -rs --argjson row "$row" '
@@ -171,7 +176,7 @@ plot_syscall_time() {
 		stats dir."time-total.tsv" using 3 name "T" nooutput
 		stats dir."time-total.tsv" using 1 name "R" nooutput
 		set title "io-intensive: where the time inside system calls goes"
-		set xlabel "Seconds (without accept, which waits for run.sh)" \
+		set xlabel "Seconds (without accept, which waits for run-one.sh)" \
 			textcolor rgb muted offset 0,0.5
 		set ytics textcolor rgb ink
 		set yrange [R_max + 0.6:-0.6]
@@ -263,7 +268,7 @@ plot_time() {
 				fi
 
 				# The pause and accept are left out: they only wait
-				# for run.sh.
+				# for run-one.sh.
 				# Columns: row, start, end, kind (1-6), in %, run
 				# time in ms
 				jq -rs --argjson row "$row" '
@@ -408,9 +413,52 @@ plot_bursts() {
 	EOF
 }
 
+# Chart 7: the states of the process that hung, second by second.
+plot_hang() {
+	local out=hang.png file=$results/experiments/hang.json calls
+
+	[ -f "$file" ] || {
+		skip "$out" "no results from experiments/hang.sh"
+		return 0
+	}
+
+	# Columns: second, kind (1-3), start, end, in %
+	jq -rs 'to_entries | .[-30:][] | (.key + 1) as $second | .value
+		| [.on_cpu_ms, .runnable_delay_ms, .blocked_ms]
+		| add as $ms | map(100 * . / $ms) | . as $t
+		| range(3) | select($t[.] > 0)
+		| [$second, . + 1, ($t[:.] | add // 0), ($t[:. + 1] | add)] | @tsv
+	' "$file" >"$tmp/hang.tsv"
+	calls=$(jq -s '.[-30:] | map(.syscall_count) | add' "$file")
+
+	{
+		echo "calls = $calls"
+		cat <<-'EOF'
+			# The same colors as in time.png.
+			file = dir."hang.tsv"
+			color(k) = word("#404040 #b5179e #f47230", k)
+			kinds = "'on-CPU' 'waiting for a CPU' 'blocked: futex'"
+			stats file using 1 name "S" nooutput
+			set title "The hang in cpu-intensive shm, second by second"
+			set xlabel sprintf("Second of the capture (system calls in all %d seconds: %d)", \
+				S_max - S_min + 1, calls) textcolor rgb muted offset 0,0.5
+			set xrange [S_min - 0.6:S_max + 0.6]
+			set xtics 5
+			set yrange [0:100]
+			set ytics 0, 25, 100
+			set format y "%g%%"
+			set grid ytics lt 1 lc rgb grid lw 0.5
+			plot for [k = 1:3] file using \
+				($2 == k ? $1 : NaN):3:($1 - 0.45):($1 + 0.45):3:4 \
+				with boxxyerror lc rgb color(k) title word(kinds, k)
+		EOF
+	} | draw "$out" 760 300
+}
+
 plot_calls_vs_time
 plot_syscall_time
 plot_histogram
 plot_time
 plot_competitor
 plot_bursts
+plot_hang

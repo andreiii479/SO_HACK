@@ -1,6 +1,6 @@
 #!/bin/bash
 # The tables in REPORT.md and DETAILS.md that are between these two comments are
-# made from the files in results/, so they cannot contain old numbers:
+# made from the files in submission/results/, so they cannot contain old numbers:
 #   <!-- table: NAME (made by tables.sh) -->
 #   <!-- end -->
 #
@@ -11,7 +11,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-saved=results/experiments
+results=submission/results
+saved=$results/experiments
 
 rows() {
 	awk -f experiments/summary.awk "$1"
@@ -30,7 +31,7 @@ table_calls() {
 					"| \($name) | \(map(.syscall_count) | add) | " +
 					(map(.syscall_duration_histogram) | transpose
 					 | map(add | tostring) | join(" | ")) + " |"
-				' "results/$workload-$ipc-$role.json"
+				' "$results/$workload-$ipc-$role.json"
 			done
 		done
 	done
@@ -48,11 +49,11 @@ table_latency() {
 	echo "| IPC | Median | p99 | Maximum |"
 	echo "| --- | -----: | --: | ------: |"
 	for ipc in shm unix net; do
-		echo "| $ipc |$(latency_cells <"results/io-intensive-$ipc-latency.txt")"
+		echo "| $ipc |$(latency_cells <"$results/io-intensive-$ipc-latency.txt")"
 		# See the text under the table.
 		[ "$ipc" != shm ] ||
 			echo "| shm, without the first 101 updates |$(tail -n +102 \
-				results/io-intensive-shm-latency.txt | latency_cells)"
+				"$results/io-intensive-shm-latency.txt" | latency_cells)"
 	done
 }
 
@@ -68,10 +69,10 @@ table_queue() {
 		# See section 3 of DETAILS.md.
 		[ "$ipc" != shm ] || skip=101
 		read -r median p99 _ < <(tail -n +$((skip + 1)) \
-			"results/io-intensive-$ipc-latency.txt" |
+			"$results/io-intensive-$ipc-latency.txt" |
 			sort -n | awk -f experiments/latency.awk)
 		rate=$(jq -s '.[1].syscalls.fsync.count' \
-			"results/io-intensive-$ipc-consumer.json")
+			"$results/io-intensive-$ipc-consumer.json")
 		awk -v ipc="$ipc" -v median="$median" -v p99="$p99" -v rate="$rate" '
 			BEGIN {
 				printf "| %s | %.*f ms | %.*f ms | %d | %.0f |\n", ipc,

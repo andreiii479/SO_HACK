@@ -1,69 +1,23 @@
 # Details
 
-The longer tests behind [REPORT.md](REPORT.md).
-
-All tests that change a workload were run on copies of it.
+Supporting measurements for [the report](REPORT.md). Workload modifications used in experiments were made on copies.
 
 ## 1. `futex` calls in `cpu-intensive` shm
 
-We expected a program that only computes to make very few system calls, but the observer counted 50582 `futex` calls in the shm consumer.
-
-**How we tested it.** We pinned copies of the workload to the two types of cores and counted how often the consumer found the buffer empty. Each arrangement was run once normally and once with `strace -c`, to count the `futex` calls:
+The unpinned SHM consumer made **50,582 `futex` calls**. To investigate, we pinned each process to a different core and repeated each configuration with `strace -c`.
 
 | Producer core | Consumer core | Producer time | Consumer time | Buffer found empty | `futex` calls (`strace`) |
 | ------------- | ------------- | ------------: | ------------: | -----------------: | -----------------------: |
 | fast | slow | 38.3 s | 59.5 s | 0 | 0 |
 | slow | fast | 54.6 s | 54.1 s | 1.29 billion times | 24278 |
 
-**What it shows.**
-
-* **Slow consumer:** it is always behind, so there is always a value waiting. The two processes almost never want the lock at the same time.
-* **Fast consumer:** it catches up with the producer. It does not sleep while the buffer is empty, but locks and unlocks the mutex in a loop to check for new values. The two processes often want the lock at the same time, so one makes a `futex` call to wait and the other one to wake it.
-
-**They almost never sleep.** The consumer made 8700 `FUTEX_WAIT` calls, but 8675 of them returned an error immediately, because the lock had changed in the meantime. It slept only 25 times, for 0.07 ms in the whole run, and the producer 7 times, for 0.05 ms.
-
-**The observed run** was not pinned, but it looks like the second case: after startup, the consumer made no calls until the third second, then about 1100 per second, as if it had caught up with the producer.
-The exact number depends on timing, which `strace` changes, so 24278 and 50582 are not directly comparable.
-
-The run times of the three `cpu-intensive` variants cannot be compared, because they do not do the same work:
-
-| Variant | Values | `COLLATZ_BATCH` |
-| ------- | -----: | --------------: |
-| shm | 50000 | 5000 |
-| unix, net | 10000 | 3000 |
+A fast consumer repeatedly locks the mutex to check an empty buffer. Of 8,700 wait attempts, 8,675 returned immediately because the lock had already changed. The consumer slept only 25 times, for 0.07 ms in total. CPU placement and tracing both affect contention.
 
 ## 2. Calling `fsync` less often
 
-The breakdown of the `io-intensive` shm consumer, for the whole run:
+In the SHM I/O consumer, **10,001 flushes accounted for 96.8% of syscall time**. For the UNIX consumer on the laptop, flushing every 10 updates reduced median runtime from 2,906 to 391 ms across five runs. Updates since the last flush remain at risk if power fails.
 
-| Call | Count | Average | Share of system call time |
-| ---- | ----: | ------: | ------------------------: |
-| `fsync` | 10001 | 275 us | 96.8% |
-| `write` | 10066 | 7 us | 2.6% |
-| `futex` | 9906 | 1.5 us | 0.5% |
-
-All 9 calls slower than 1 ms are `fsync`. So are all the calls in the `<1ms` bucket except two from program startup (`execve` and one `openat`).
-
-**How we tested it.** If `fsync` is the bottleneck, calling it less often should make the consumer much faster.
-We used copies of the `io-intensive` unix consumer that differ only in how they call `fsync` (10000 updates, log file on the same disk, median of 5 runs):
-
-| When the log is flushed | Run time | Speedup |
-| ----------------------- | -------: | ------: |
-| every update (original) | 2906 ms | 1x |
-| every update, with `fdatasync` | 2885 ms | 1x |
-| every 10 updates | 391 ms | 7x |
-| every 100 updates | 119 ms | 24x |
-| every 1000 updates | 79 ms | 37x |
-| only at the end | 82 ms | 35x |
-
-**What it shows.**
-
-* Without the `fsync` after each update, the run time drops by 97%. This is close to what the observer measured for the same consumer in another run: 96% of the run time was spent in `fsync` calls.
-* Each flush costs about 0.3 ms, whether it saves 1 update or 100. The number of flushes matters, not the amount of data, so `fdatasync` does not help.
-* Flushing every 1000 updates is as fast as flushing only at the end. The difference between them is too small to matter.
-* The cost is safety: if the system crashes or loses power, the updates written after the last flush can be lost. Flushing every 10 updates is already 7 times faster and risks only a few updates.
-
-**Can the observer predict this?** If it says how long a program is in `fsync`, we also know how much time we can save. `experiments/fsync.sh` checks this in the Ubuntu 26.04 virtual machine. It runs the original program with a small library loaded before it (`LD_PRELOAD`), which skips some of the `fsync` calls. Median of 5 runs, with the smallest and the largest:
+On the Ubuntu 26.04 VM, `experiments/fsync.sh` varied the flush interval with `LD_PRELOAD`. Values are medians with the range across five runs.
 
 <!-- table: fsync (made by tables.sh) -->
 | The log is flushed | Run time (ms) | In `fsync` (ms) | The rest (ms) |
@@ -73,12 +27,11 @@ We used copies of the `io-intensive` unix consumer that differ only in how they 
 | only at the end | 16 (15.9-16.5) | 2.4 (2.4-3) | 13.5 (13.5-13.7) |
 <!-- end -->
 
-* **Time saved:** the observer predicts 4.73 s (all the time in `fsync`). Without the `fsync` after each update, the program is 4.83 s faster, so the prediction is 2% too low.
-* **Time left:** the prediction is wrong. It would be 111 ms, but the program needs only 16 ms. Probably each wait also slows down the code around it, but we did not measure why.
+Flushing only at the end saved **4.83 s**, close to the **4.73 s** spent in `fsync` in the baseline. The remaining runtime also fell. We did not isolate the cause of that smaller change.
 
 ## 3. Message latency and queue length
 
-The producer stores a timestamp in each update, and the `io-intensive` consumers write the latency to `updates.log`:
+The I/O consumers logged the age of each update. The SHM producer filled its buffer during the runner’s startup delay. Removing the first 101 updates reduced SHM p99 from **627.9 to 38.8 ms**. Socket producers waited in `accept` before sending.
 
 <!-- table: latency (made by tables.sh) -->
 | IPC | Median | p99 | Maximum |
@@ -89,21 +42,9 @@ The producer stores a timestamp in each update, and the `io-intensive` consumers
 | net | 1497 ms | 2859 ms | 2885 ms |
 <!-- end -->
 
-The p99 is a measured value: the smallest one that is at least as large as 99% of the values.
-
-The first 101 shm updates wait about 0.6 s only because `run.sh` starts the producer 0.5 s before the consumer, then also has to attach the observer. Until then, the producer has already filled the buffer. The socket producers wait for the consumer in `accept` before they send anything.
-
-**The queue estimate** is the median latency multiplied by the updates per second (the `fsync` calls in second 2 of the consumer results). Both numbers come from the same run.
-
-* **shm:** 98 updates, which matches the shared buffer of 100.
-* **unix:** 171 updates, held by the socket buffer.
-* **net:** 5199 updates. The producer sends everything almost at once, so the queue starts near 10000 and drops to 0. The median update has about 5000 updates in front of it, and the last one waits 2.9 s.
-
 ## 4. Comparison with `strace`
 
-Both the observer (with our `run.sh`) and `strace -f -c` include program startup.
-
-`io-intensive` shm consumer:
+Both tools captured startup. Across the six market-data programs, per-syscall counts and errors matched. For the SHM I/O consumer, only the timing-sensitive `futex` count differed.
 
 | Call | Observer | `strace` |
 | ---- | -------: | -------: |
@@ -113,33 +54,9 @@ Both the observer (with our `run.sh`) and `strace -f -c` include program startup
 | the other 19 calls | 41 | 41 |
 | errors, without `futex` | 2 | 2 |
 
-The number of `futex` calls depends on timing: a call is needed only if the other process is sleeping or must be waited for, and `strace` changes the timing by stopping the process at every call.
-
-For `market-data`, both tools report the same number of calls for every system call, and the same errors:
-
-| IPC | Role | Calls | Errors |
-| --- | ---- | ----: | -----: |
-| shm | consumer | 40 | 2 |
-| shm | producer | 45 | 2 |
-| unix | consumer | 139 | 2 |
-| unix | producer | 149 | 3 |
-| net | consumer | 139 | 2 |
-| net | producer | 148 | 2 |
-
 ## 5. The mutex bug
 
-`cpu-intensive/shm/producer.c` initialized a mutex used by two processes with default attributes:
-
-```c
-pthread_mutex_init(&cb->mutex, NULL);
-```
-
-By default, a mutex is private to one process. This had two effects:
-
-* **Hang:** a process sleeps in `FUTEX_WAIT_PRIVATE`, and the unlock from the other process never wakes it.
-* **Crash:** for a private mutex in a process with a single thread, glibc skips the atomic instruction. Both processes can then hold the lock, and a glibc assertion stops one of them.
-
-We tested copies of the workload, with busy loops on the same CPUs as extra load:
+The SHM producer initialized a mutex shared by two processes with process-private attributes. An unlock could leave the other process asleep in `FUTEX_WAIT_PRIVATE`. Setting `PTHREAD_PROCESS_SHARED` corrected the initialization.
 
 | Version | Extra load | Runs | Hung | Crashed | No failure |
 | ------- | ---------- | ---: | ---: | ------: | ---------- |
@@ -148,10 +65,151 @@ We tested copies of the workload, with busy loops on the same CPUs as extra load
 | fixed | yes | 18 | 0 | 0 | 18 (stopped after 45 s) |
 | fixed | yes | 3 | 0 | 0 | 3 (finished) |
 
-The fix is to set `PTHREAD_PROCESS_SHARED` with `pthread_mutexattr_setpshared()`.
-We then ran the fixed workload itself twice with the same kind of extra load and once without. All three runs finished, with all 50000 values consumed.
+Of the 21 trials with the fix under load, **18 were stopped after 45 seconds** and **three ran to completion**. The capture from the Ubuntu 26.04 VM shows the original workload blocked in `futex` from second 76 onward. [Captured wait](submission/results/experiments/hang.json)
 
-**What the observer shows for a hung run.** The blocked `futex` never returns, so it is never counted: the run shows 0 calls per second, exactly like a normal run in which the processes never compete for the lock.
-The time accounting was added after this test. In a small program with the same mistake (`tests/private-mutex.sh`), it shows the process blocked in `futex` for the whole second, every second.
+## 6. Bonus measurements
 
-Later, `experiments/hang.sh` captured the original workload with the time accounting, in the Ubuntu 26.04 virtual machine. The first run finished and the second one hung. The capture (`results/experiments/hang.json`) shows the moment: the process uses the CPU until second 76, then it is blocked in `futex` until the end of the capture.
+### 6.1. Per-syscall breakdown
+
+On syscall exit, the observer records the count, errors, elapsed time and duration bucket by syscall number. In the SHM I/O consumer’s second sample, **3,466 `fsync` calls took 955,578 µs** and **3,469 `futex` calls took 5,065 µs**.
+
+![The calls that are frequent are not the ones that take time](submission/plots/calls-vs-time.png)
+
+### 6.2. Message latency and queue length
+
+We estimated queue length from median message age × processing rate, using the consumer’s second-sample flush rate. The SHM estimate excludes the 101 startup updates described in §3. Its estimated **98 updates** fit the **100-slot** buffer.
+
+<!-- table: queue (made by tables.sh) -->
+| IPC | Median latency | p99 | Updates per second | Estimated queue |
+| --- | -------------: | --: | -----------------: | --------------: |
+| shm | 28.3 ms | 38.8 ms | 3466 | 98 |
+| unix | 49.2 ms | 83.0 ms | 3467 | 171 |
+| net | 1497 ms | 2859 ms | 3472 | 5199 |
+<!-- end -->
+
+### 6.3. Comparison with `strace -c`
+
+Separate runs of the SHM I/O consumer agreed on **10,001 flushes and 10,066 writes**. See the [full comparison](#4-comparison-with-strace).
+
+### 6.4. Time accounting
+
+Scheduler events split each thread’s lifetime into running, runnable and blocked time. One SHM I/O consumer sample contained **87.905 ms on CPU, 10.210 ms runnable and 902.482 ms blocked in `fsync`**. Open waits contribute to the current interval.
+
+![Where the time of each program goes](submission/plots/time.png)
+
+### 6.5. Waits and calls that have not ended
+
+A BPF iterator finds threads already waiting at attachment. In `tests/private-mutex.sh`, the observer reported **zero completed calls** and **3,003.502 ms in `FUTEX_WAIT_PRIVATE`**. For calls already in progress at attachment, reported age is a lower bound.
+
+### 6.6. Who ended each wait
+
+The `sched_waking` handler records the waking task or interrupt context. Completed waits are charged at their full duration, so a wait spanning several samples can exceed one second in the sample where it ends.
+
+| Program | Blocked in | Woken by | Waits | Time |
+| ------- | ---------- | -------- | ----: | ---: |
+| producer | `futex` | `io-shm-consumer` | 9910 | 3.20 s |
+| consumer | `fsync` | `jbd2` (the ext4 journal) | 10000 | 2.50 s |
+| consumer | `fsync` | `interrupt` | 9994 | 0.11 s |
+
+Together, the main waits form a chain. Each arrow means "waits for". The producer and the consumer were captured in separate runs.
+
+```text
+producer ── futex, 3.20 s ──> consumer ── fsync, 2.50 s ──> jbd2 (the ext4 journal)
+```
+
+### 6.7. A test with a known answer
+
+`tests/known-answer.sh` compares scheduler measurements with the test program’s own clocks during computation, sleep and CPU contention. The one- and two-thread tests passed the **1% tolerance**. [Recorded measurements](submission/results/experiments/known-answer.txt)
+
+### 6.8. CPU time per message
+
+A four-CPU **Ubuntu 26.04 VM** supplied the figures below. For each syscall type, CPU time per message is (elapsed time − blocked time − runnable time) / 10,000 updates.
+
+<!-- table: cost (made by tables.sh) -->
+| Program | Call | Time in the calls | Blocked | Waiting for a CPU | On-CPU, per message |
+| ------- | ---- | ----------------: | ------: | ----------------: | ------------------: |
+| `cpu-intensive` net producer | `sendto` | 41.3 ms | 0.0 ms | 0.0 ms | 4.13 us |
+| `cpu-intensive` unix producer | `writev` | 0.1 ms | 0.0 ms | 0.0 ms | 0.01 us |
+| `io-intensive` net producer | `sendto` | 6.5 ms | 0.0 ms | 0.0 ms | 0.65 us |
+| `io-intensive` unix producer | `sendto` | 5452.4 ms | 5446.4 ms | 0.2 ms | 0.58 us |
+| `io-intensive` shm producer | `futex` | 6076.2 ms | 5996.4 ms | 26.2 ms | 5.36 us |
+| `io-intensive` shm consumer | `fsync` | 5421.7 ms | 5076.6 ms | 90.7 ms | 25.44 us |
+<!-- end -->
+
+### 6.9. Extra CPU load
+
+`experiments/competitor.sh` alternated five runs per condition on the Ubuntu 26.04 VM. A busy competitor on the same core added **4,775 ms of runnable wait** to the median TCP consumer run.
+
+<!-- table: competitor (made by tables.sh) -->
+| Condition | Run time (ms) | On-CPU (ms) | Waiting for a CPU (ms) | Blocked (ms) |
+| --------- | ------------: | ----------: | ---------------------: | -----------: |
+| alone | 4709 (4678-4710) | 4708 (4677-4709) | 0.1 (0.1-0.2) | 0.6 (0.5-1.5) |
+| with a competitor | 9552 (9510-9557) | 4774 (4754-4777) | 4775 (4753-4777) | 0.5 (0.5-0.5) |
+<!-- end -->
+
+![Run time with and without a competitor](submission/plots/competitor.png)
+
+### 6.10. Overhead of the observer
+
+`experiments/overhead.sh` alternated ten runs per condition on the same cores. The synthetic loop measures cost per call. The workload table shows end-to-end runtime, with median and range.
+
+<!-- table: overhead_loop (made by tables.sh) -->
+| `getppid` in a loop, with | Time per call (ns) |
+| ------------------------- | -----------------: |
+| nothing | 43.7 (43.5-43.9) |
+| the observer, on another process | 80.6 (79.9-81.8) |
+| the observer | 168 (168-169) |
+| strace -c | 33142 (32996-33221) |
+<!-- end -->
+
+<!-- table: overhead_programs (made by tables.sh) -->
+| Run time (ms), with | `io-intensive` unix consumer | `cpu-intensive` net consumer |
+| ------------------- | ---------------------------: | ----------------------------: |
+| nothing | 4852 (4752-4933) | 4727 (4717-4734) |
+| the observer | 4910 (4832-4974) | 4732 (4729-4741) |
+| strace -c | 6177 (6062-6328) | 5275 (5254-5301) |
+<!-- end -->
+
+### 6.11. Steady rate and bursts
+
+On the laptop, `experiments/bursts.sh` sent **1,000 updates/s**, either evenly spaced or in two bursts of 500 per second. Latency starts at the scheduled send time, including producer backlog. The table summarizes five runs per condition.
+
+<!-- table: bursts (made by tables.sh) -->
+| Producer | Median (ms) | p99 (ms) | Maximum (ms) |
+| -------- | ----------: | -------: | -----------: |
+| shm, evenly spaced | 0.00539 (0.00536-0.00543) | 0.224 (0.0156-0.318) | 7.79 (3.94-8.19) |
+| shm, in bursts | 70.4 (69.9-79.3) | 138 (136-160) | 152 (147-184) |
+| unix, evenly spaced | 0.0063 (0.00625-0.00638) | 0.19 (0.0175-0.491) | 8.07 (3.96-8.46) |
+| unix, in bursts | 70.4 (69.4-76.3) | 139 (136-149) | 152 (150-167) |
+| net, evenly spaced | 0.011 (0.0109-0.0111) | 0.397 (0.17-0.674) | 8.14 (7.9-8.27) |
+| net, in bursts | 70.1 (69.6-70.7) | 137 (136-140) | 152 (147-156) |
+<!-- end -->
+
+![Latency of each update](submission/plots/bursts.png)
+
+## Capture totals
+
+Each row covers one run including startup. The CPU/SHM workload processes 50,000 values with more Collatz work per value. The CPU socket variants process 10,000.
+
+<!-- table: calls (made by tables.sh) -->
+| Workload | IPC | Role | Calls | <10us | <100us | <1ms | <10ms | >=10ms |
+| -------- | --- | ---- | ----: | ----: | -----: | ---: | ----: | -----: |
+| market-data | shm | consumer | 40 | 34 | 5 | 1 | 0 | 0 |
+| market-data | shm | producer | 45 | 40 | 4 | 1 | 0 | 0 |
+| market-data | unix | consumer | 139 | 133 | 4 | 2 | 0 | 0 |
+| market-data | unix | producer | 149 | 139 | 8 | 1 | 0 | 1 |
+| market-data | net | consumer | 139 | 126 | 10 | 3 | 0 | 0 |
+| market-data | net | producer | 148 | 135 | 11 | 1 | 0 | 1 |
+| cpu-intensive | shm | consumer | 50622 | 50614 | 6 | 2 | 0 | 0 |
+| cpu-intensive | shm | producer | 17006 | 16994 | 11 | 1 | 0 | 0 |
+| cpu-intensive | unix | consumer | 48 | 32 | 14 | 1 | 0 | 1 |
+| cpu-intensive | unix | producer | 54 | 42 | 10 | 1 | 0 | 1 |
+| cpu-intensive | net | consumer | 10039 | 10024 | 11 | 3 | 1 | 0 |
+| cpu-intensive | net | producer | 10043 | 10028 | 13 | 1 | 0 | 1 |
+| io-intensive | shm | consumer | 30014 | 18888 | 1124 | 9993 | 9 | 0 |
+| io-intensive | shm | producer | 19943 | 10029 | 13 | 9892 | 8 | 1 |
+| io-intensive | unix | consumer | 30107 | 19064 | 1040 | 9998 | 5 | 0 |
+| io-intensive | unix | producer | 10137 | 10074 | 14 | 1 | 0 | 48 |
+| io-intensive | net | consumer | 30109 | 18668 | 1437 | 9999 | 5 | 0 |
+| io-intensive | net | producer | 10136 | 10121 | 13 | 1 | 0 | 1 |
+<!-- end -->
