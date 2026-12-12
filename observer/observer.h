@@ -44,12 +44,12 @@ struct syscall_stats {
 };
 
 /*
- * What a thread can be blocked in: a system call (same slots as above), or one
- * of these two.
+ * Where a thread can be when it waits: in a system call (same slots as above),
+ * or one of these two.
  */
-#define BLOCKED_NO_SYSCALL SYSCALL_SLOTS
-#define BLOCKED_STOPPED (SYSCALL_SLOTS + 1)
-#define BLOCKED_SLOTS (SYSCALL_SLOTS + 2)
+#define WAIT_NO_SYSCALL SYSCALL_SLOTS
+#define WAIT_STOPPED (SYSCALL_SLOTS + 1)
+#define WAIT_SLOTS (SYSCALL_SLOTS + 2)
 
 enum thread_state {
 	THREAD_NEW, /* nothing known yet */
@@ -62,15 +62,28 @@ enum thread_state {
 /* Where the time went. Only states that have ended are included. */
 struct time_stats {
 	__u64 on_cpu_ns;
-	__u64 runnable_ns;
-	__u64 blocked_ns[BLOCKED_SLOTS];
+	__u64 runnable_ns[WAIT_SLOTS];
+	__u64 blocked_ns[WAIT_SLOTS];
 	__u64 context_switches;
+	/* Computed by main.c from the start and the end of the thread. */
+	__u64 alive_ns;
 };
 
 /* What a thread is blocked in. */
 struct wait_reason {
-	__u32 slot; /* one of BLOCKED_SLOTS */
+	__u32 slot; /* one of WAIT_SLOTS */
 	__u32 futex_slot; /* only for the futex call */
+};
+
+/* The system call a thread is in. */
+struct running_syscall {
+	__u64 start; /* entry time, ns */
+	/* Parts that have ended. The rest of the call was spent on a CPU. */
+	__u64 blocked_ns;
+	__u64 runnable_ns;
+	/* 1 if it began before the observer; start is when we found it. */
+	__u64 partial;
+	struct wait_reason call;
 };
 
 #define COMM_LEN 16
@@ -92,6 +105,7 @@ struct waker {
 };
 
 struct thread_time {
+	__u64 start; /* when we first saw the thread, ns */
 	__u64 since; /* when the current state began, ns */
 	__u32 state; /* enum thread_state */
 	struct wait_reason wait; /* of the current or last wait */

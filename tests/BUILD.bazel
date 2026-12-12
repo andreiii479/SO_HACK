@@ -10,3 +10,9 @@ cc_binary(
     srcs = ["private-mutex.c"],
     linkopts = ["-pthread"],
 )
+
+cc_binary(
+    name = "known-answer",
+    srcs = ["known-answer.c"],
+    linkopts = ["-pthread"],
+)

@@ -1,0 +1,38 @@
+== 1 thread(s), one line per second
+  on-CPU     CPU wait   blocked  calls  in call
+   913.1          0.1      87.0     35  -
+  1000.1          0.1       0.0      0  -
+  1000.2          0.1       0.0      0  -
+    86.7          0.0     913.6      2  clock_nanosleep
+     0.0          0.0    1000.3      0  clock_nanosleep
+     0.0          0.0    1000.3      0  clock_nanosleep
+   458.4        456.2      85.8      6  -
+   498.1        502.2       0.0      0  -
+   501.0        499.2       0.0      0  -
+    42.1         44.0       0.1      7  -
+     0.0          0.0       0.0      0  -
+ok   on-CPU: observer 4499.673 ms, program 4497.313 ms, difference 0.052%
+ok   waiting for a CPU: observer 1501.811 ms, program 1503.479 ms, difference -0.111%
+ok   blocked in clock_nanosleep: observer 3000.086 ms, program 3000.079 ms, difference 0%
+ok   sum of the states: at most 0.001 ms from the lifetime of the threads
+ok   samples that show the sleep before it ends: 2
+PASS
+== 2 thread(s), one line per second
+  on-CPU     CPU wait   blocked  calls  in call
+  1868.0          0.2      65.8     49  -
+  2000.4          0.2       0.0      0  -
+  2000.5          0.1       0.0      0  -
+   131.7          0.0    1869.0      4  clock_nanosleep
+     0.0          0.0    2000.7      0  clock_nanosleep
+     0.0          0.0    2000.6      0  clock_nanosleep
+   935.5        935.1     130.1     15  -
+  1000.5       1000.3       0.0      0  -
+  1000.4       1000.2       0.0      0  -
+    64.3         66.3       0.2     10  -
+     0.0          0.0       0.0      0  -
+ok   on-CPU: observer 9001.306 ms, program 8999.720 ms, difference 0.018%
+ok   waiting for a CPU: observer 3002.409 ms, program 3002.189 ms, difference 0.007%
+ok   blocked in clock_nanosleep: observer 6000.15 ms, program 6000.136 ms, difference 0%
+ok   sum of the states: at most 0.034 ms from the lifetime of the threads
+ok   samples that show the sleep before it ends: 2
+PASS

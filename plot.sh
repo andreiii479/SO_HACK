@@ -7,6 +7,9 @@
 #         plots/syscall-time.png   io-intensive: time spent in each kind of syscall
 #         plots/histogram.png      all runs: how long the syscalls take
 #         plots/time.png           all runs: running, or waiting for what
+#         plots/competitor.png     experiments/competitor.sh: the median run of each
+#                                  condition
+#         plots/bursts.png         experiments/bursts.sh: latency of each update
 #
 # Missing or unusable result files are skipped with a message.
 
@@ -164,7 +167,7 @@ plot_syscall_time() {
 
 	draw "$out" 760 $((150 + 34 * row)) <<-'EOF'
 		color(k) = word("#257de0 #f47230 #00b894 #b4b4b4", k)
-		kinds = "'fsync (disk)' 'futex (shm)' 'sendto, recvfrom (sockets)' others"
+		kinds = "'fsync (log file)' 'futex (shm)' 'sendto, recvfrom (sockets)' others"
 		stats dir."time-total.tsv" using 3 name "T" nooutput
 		stats dir."time-total.tsv" using 1 name "R" nooutput
 		set title "io-intensive: where the time inside system calls goes"
@@ -291,7 +294,7 @@ plot_time() {
 	draw "$out" 760 $((140 + 23 * row)) <<-'EOF'
 		# The waits have the same colors as in syscall-time.png.
 		color(k) = word("#404040 #b5179e #257de0 #f47230 #00b894 #b4b4b4", k)
-		kinds = "'on-CPU' 'waiting for a CPU' 'blocked: fsync (disk)' \
+		kinds = "'on-CPU' 'waiting for a CPU' 'blocked: fsync' \
 			'blocked: futex (shm)' 'blocked: sockets' 'blocked: others'"
 		duration(ms) = ms < 1000 ? sprintf("%.1f ms", ms) : sprintf("%.1f s", ms / 1000)
 		stats dir."state-rows.tsv" using 1 name "R" nooutput
@@ -314,7 +317,100 @@ plot_time() {
 	EOF
 }
 
+# Chart 5: the same program, alone and with another one on its core.
+plot_competitor() {
+	local out=competitor.png file=$results/experiments/competitor.tsv row=0 condition
+
+	[ -f "$file" ] || {
+		skip "$out" "no results from experiments/competitor.sh"
+		return 0
+	}
+
+	: >"$tmp/competitor.tsv"
+	for condition in "alone" "with a competitor"; do
+		# Sorted by run time, so the middle line is the median run.
+		# Columns: row, condition, run time, on-CPU, waiting, in seconds
+		awk -F '\t' -v name="$condition" '$1 == name' "$file" |
+			sort -t "$(printf '\t')" -k 2 -n |
+			awk -F '\t' -v row="$row" '
+				{ line[NR] = row "\t" $1 "\t" $2 / 1000 "\t" $3 / 1000 "\t" $4 / 1000 }
+				END { print line[int((NR + 1) / 2)] }' >>"$tmp/competitor.tsv"
+		row=$((row + 1))
+	done
+
+	draw "$out" 760 200 <<-'EOF'
+		# The same colors as in time.png.
+		file = dir."competitor.tsv"
+		stats file using 3 name "T" nooutput
+		set title "cpu-intensive net consumer: the extra time is spent waiting for a CPU"
+		set xlabel "Seconds" textcolor rgb muted offset 0,0.5
+		set ytics textcolor rgb ink
+		set yrange [1.6:-0.6]
+		set xrange [0:T_max * 1.12]
+		set grid xtics lt 1 lc rgb grid lw 0.5
+		plot file using ($4 / 2):1:(0):4:($1 - 0.3):($1 + 0.3) \
+			with boxxyerror lc rgb "#404040" title "on-CPU", \
+			"" using ($4 + $5 / 2):1:4:($4 + $5):($1 - 0.3):($1 + 0.3) \
+			with boxxyerror lc rgb "#b5179e" title "waiting for a CPU", \
+			"" using ($3 + T_max * 0.012):1:(sprintf("%.1f s", $3)):ytic(2) \
+			with labels left textcolor rgb ink notitle
+	EOF
+}
+
+# Chart 6: how old each update is, at the same average rate.
+plot_bursts() {
+	local out=bursts.png ipc mode
+
+	for ipc in shm unix net; do
+		for mode in even burst; do
+			[ -f "$results/experiments/bursts-$ipc-$mode.txt" ] || {
+				skip "$out" "no results from experiments/bursts.sh"
+				return 0
+			}
+			# 2000 updates from the middle of the run.
+			# Columns: update, latency in ms
+			awk 'NR > 4000 && NR <= 6000 { print NR "\t" $1 / 1000 }' \
+				"$results/experiments/bursts-$ipc-$mode.txt" \
+				>"$tmp/bursts-$ipc-$mode.tsv"
+		done
+	done
+
+	draw "$out" 760 330 <<-'EOF'
+		set multiplot layout 1,3 margins 0.08,0.98,0.3,0.76 spacing 0.04 \
+			title "How old each update is: 1000 updates per second, sent in two ways" \
+			font ",12" textcolor rgb ink offset 0,-0.5
+		set xrange [4000:6000]
+		set xtics 4500, 1000
+		set grid ytics lt 1 lc rgb grid lw 0.5
+		stats dir."bursts-shm-burst.tsv" using 2 name "A" nooutput
+		stats dir."bursts-unix-burst.tsv" using 2 name "B" nooutput
+		stats dir."bursts-net-burst.tsv" using 2 name "C" nooutput
+		top = A_max > B_max ? A_max : B_max
+		top = C_max > top ? C_max : top
+		set yrange [0:top * 1.05]
+		set ylabel "Latency (ms)" textcolor rgb muted offset 1,0
+		do for [ipc in "shm unix net"] {
+			set title ipc textcolor rgb muted offset 0,-0.5
+			set xlabel "Update number" textcolor rgb muted offset 0,0.5
+			if (ipc eq "unix") {
+				set key at screen 0.5, 0.06 center horizontal maxrows 1 width 2
+			} else {
+				unset key
+			}
+			plot dir."bursts-".ipc."-burst.tsv" using 1:2 with lines \
+				lc rgb "#257de0" lw 1 title "in bursts", \
+				dir."bursts-".ipc."-even.tsv" using 1:2 with lines \
+				lc rgb "#404040" lw 1 title "evenly spaced"
+			unset ylabel
+			set format y ""
+		}
+		unset multiplot
+	EOF
+}
+
 plot_calls_vs_time
 plot_syscall_time
 plot_histogram
 plot_time
+plot_competitor
+plot_bursts

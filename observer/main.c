@@ -21,11 +21,11 @@
 #define NSEC_PER_MSEC 1000000.0
 
 /* Indexed by syscall number; generated from the system headers. */
-static const char *const slot_names[BLOCKED_SLOTS] = {
+static const char *const slot_names[WAIT_SLOTS] = {
 #include "syscall_names.inc"
 	[SYSCALL_OTHER] = "other",
-	[BLOCKED_NO_SYSCALL] = "no_syscall",
-	[BLOCKED_STOPPED] = "stopped",
+	[WAIT_NO_SYSCALL] = "no_syscall",
+	[WAIT_STOPPED] = "stopped",
 };
 
 static const char *const futex_names[FUTEX_COMMANDS] = {
@@ -49,6 +49,13 @@ struct current_wait {
 	__u32 tid; /* 0 if no thread is blocked */
 	struct wait_reason reason;
 	__u64 ns;
+};
+
+/* The oldest system call that has not returned yet. */
+struct current_call {
+	__u32 tid; /* 0 if no thread is in a system call */
+	struct running_syscall info; /* with the time of the current state */
+	__u64 age_ns;
 };
 
 struct waker_entry {
@@ -179,16 +186,24 @@ static __u64 now_ns(void)
 	return ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec;
 }
 
+/* 0 if they are in the wrong order: clocks of different CPUs differ by a few ns. */
+static __u64 ns_between(__u64 start, __u64 end)
+{
+	return end > start ? end - start : 0;
+}
+
 static void time_add(struct time_stats *dst, const struct time_stats *src)
 {
 	int slot;
 
 	dst->on_cpu_ns += src->on_cpu_ns;
-	dst->runnable_ns += src->runnable_ns;
 	dst->context_switches += src->context_switches;
+	dst->alive_ns += src->alive_ns;
 
-	for (slot = 0; slot < BLOCKED_SLOTS; slot++)
+	for (slot = 0; slot < WAIT_SLOTS; slot++) {
+		dst->runnable_ns[slot] += src->runnable_ns[slot];
 		dst->blocked_ns[slot] += src->blocked_ns[slot];
+	}
 }
 
 static void time_sub(struct time_stats *dst, const struct time_stats *src)
@@ -196,34 +211,47 @@ static void time_sub(struct time_stats *dst, const struct time_stats *src)
 	int slot;
 
 	dst->on_cpu_ns -= src->on_cpu_ns;
-	dst->runnable_ns -= src->runnable_ns;
 	dst->context_switches -= src->context_switches;
+	dst->alive_ns -= src->alive_ns;
 
-	for (slot = 0; slot < BLOCKED_SLOTS; slot++)
+	for (slot = 0; slot < WAIT_SLOTS; slot++) {
+		dst->runnable_ns[slot] -= src->runnable_ns[slot];
 		dst->blocked_ns[slot] -= src->blocked_ns[slot];
+	}
 }
 
 /*
  * Read one thread and add its current state, which has not ended yet, to its
  * totals. Otherwise a long wait would be invisible until it ends. current_ns is
- * the duration of that state so far.
+ * the duration of that state so far, and call is the system call it is in.
  */
-static int read_thread(const struct bpf_map *map, __u32 tid,
-		       struct thread_time *thread, __u64 *current_ns)
+static int read_thread(const struct observer_bpf *skel, __u32 tid,
+		       struct thread_time *thread, __u64 *current_ns,
+		       struct current_call *call)
 {
+	__u64 pid_tgid = (__u64)skel->bss->target_tgid << 32 | tid;
+	const struct bpf_map *threads = skel->maps.threads;
 	struct time_stats *times = &thread->times;
+	struct running_syscall *info = &call->info;
+	__u32 slot = WAIT_NO_SYSCALL;
 	struct thread_time copy;
 	__u64 now = now_ns();
+	int call_err;
 	int err;
 
+	memset(call, 0, sizeof(*call));
 	/*
 	 * The kernel can change the entry while it is being copied, so read it
-	 * until two copies are identical.
+	 * until two copies are identical. The call is read between them, so it
+	 * matches the state of the thread.
 	 */
-	err = bpf_map__lookup_elem(map, &tid, sizeof(tid), thread,
+	err = bpf_map__lookup_elem(threads, &tid, sizeof(tid), thread,
 				   sizeof(*thread), 0);
 	while (!err) {
-		err = bpf_map__lookup_elem(map, &tid, sizeof(tid), &copy,
+		call_err = bpf_map__lookup_elem(skel->maps.syscall_start,
+						&pid_tgid, sizeof(pid_tgid),
+						info, sizeof(*info), 0);
+		err = bpf_map__lookup_elem(threads, &tid, sizeof(tid), &copy,
 					   sizeof(copy), 0);
 		if (err || !memcmp(&copy, thread, sizeof(copy)))
 			break;
@@ -232,26 +260,40 @@ static int read_thread(const struct bpf_map *map, __u32 tid,
 	if (err)
 		return err;
 
+	call->tid = call_err ? 0 : tid;
+	if (call->tid)
+		slot = info->call.slot;
+
 	/* The state may have started after we read the clock. */
-	*current_ns = now > thread->since ? now - thread->since : 0;
+	*current_ns = ns_between(thread->since, now);
 
-	if (thread->state == THREAD_ON_CPU)
+	if (thread->state == THREAD_ON_CPU) {
 		times->on_cpu_ns += *current_ns;
-	else if (thread->state == THREAD_RUNNABLE)
-		times->runnable_ns += *current_ns;
-	else if (thread->state == THREAD_BLOCKED)
+	} else if (thread->state == THREAD_RUNNABLE) {
+		times->runnable_ns[slot] += *current_ns;
+		info->runnable_ns += *current_ns;
+	} else if (thread->state == THREAD_BLOCKED) {
 		times->blocked_ns[thread->wait.slot] += *current_ns;
+		info->blocked_ns += *current_ns;
+	}
 
+	call->age_ns = ns_between(info->start, now);
+	times->alive_ns = ns_between(thread->start,
+				     thread->state == THREAD_EXITED ?
+				     thread->since : now);
 	return 0;
 }
 
 /*
- * Sum the times of all threads into total and find the longest current wait.
- * Finished threads are moved from the map to exited.
+ * Sum the times of all threads into total and find the longest current wait and
+ * the oldest current call. Finished threads are moved from the map to exited.
  */
-static int read_times(const struct bpf_map *map, struct time_stats *exited,
-		      struct time_stats *total, struct current_wait *wait)
+static int read_times(const struct observer_bpf *skel,
+		      struct time_stats *exited, struct time_stats *total,
+		      struct current_wait *wait, struct current_call *oldest)
 {
+	const struct bpf_map *map = skel->maps.threads;
+	struct current_call call;
 	struct thread_time thread;
 	__u64 current_ns;
 	__u32 tid, next;
@@ -260,6 +302,7 @@ static int read_times(const struct bpf_map *map, struct time_stats *exited,
 
 	*total = *exited;
 	memset(wait, 0, sizeof(*wait));
+	memset(oldest, 0, sizeof(*oldest));
 
 	key_err = bpf_map__get_next_key(map, NULL, &next, sizeof(next));
 	while (!key_err) {
@@ -267,7 +310,7 @@ static int read_times(const struct bpf_map *map, struct time_stats *exited,
 		/* Before the delete: a missing key restarts the iteration. */
 		key_err = bpf_map__get_next_key(map, &tid, &next, sizeof(next));
 
-		err = read_thread(map, tid, &thread, &current_ns);
+		err = read_thread(skel, tid, &thread, &current_ns, &call);
 		if (err)
 			return err;
 		time_add(total, &thread.times);
@@ -277,6 +320,8 @@ static int read_times(const struct bpf_map *map, struct time_stats *exited,
 			wait->reason = thread.wait;
 			wait->ns = current_ns;
 		}
+		if (call.tid && call.age_ns > oldest->age_ns)
+			*oldest = call;
 
 		if (thread.state == THREAD_EXITED) {
 			time_add(exited, &thread.times);
@@ -331,16 +376,34 @@ static int read_wakers(const struct bpf_map *map, struct waker_table *table)
 	return err == -ENOENT ? 0 : err;
 }
 
-/* Run the scan_threads BPF program, which adds the existing threads. */
-static int scan_threads(const struct bpf_link *link)
+/*
+ * Run a BPF iterator program for each thread of a process. The kernel looks the
+ * PID up in our own PID namespace.
+ */
+static int for_each_thread(const struct bpf_program *prog, pid_t pid)
 {
+	union bpf_iter_link_info target = { .task.pid = pid };
+	struct bpf_iter_attach_opts opts;
+	struct bpf_link *link;
 	char buf[64];
 	ssize_t len;
 	int fd;
 
+	/* Not LIBBPF_OPTS: it may not clear the padding, which libbpf checks. */
+	memset(&opts, 0, sizeof(opts));
+	opts.sz = sizeof(opts);
+	opts.link_info = &target;
+	opts.link_info_len = sizeof(target);
+
+	link = bpf_program__attach_iter(prog, &opts);
+	if (!link)
+		return -errno;
+
 	fd = bpf_iter_create(bpf_link__fd(link));
-	if (fd < 0)
+	if (fd < 0) {
+		bpf_link__destroy(link);
 		return fd;
+	}
 
 	/* The program runs while we read; it does not output anything. */
 	do {
@@ -348,6 +411,7 @@ static int scan_threads(const struct bpf_link *link)
 	} while (len > 0 || (len < 0 && (errno == EINTR || errno == EAGAIN)));
 
 	close(fd);
+	bpf_link__destroy(link);
 	return len < 0 ? -EIO : 0;
 }
 
@@ -408,40 +472,60 @@ static void print_by_syscall(const struct syscall_entry *entries)
 	printf("}");
 }
 
+static __u64 sum_slots(const __u64 *ns)
+{
+	__u64 sum = 0;
+	int slot;
+
+	for (slot = 0; slot < WAIT_SLOTS; slot++)
+		sum += ns[slot];
+
+	return sum;
+}
+
+/* Print the slots that are not 0 as {"name":ms,...}. */
+static void print_slots(const __u64 *ns)
+{
+	const char *sep = "";
+	int slot;
+
+	printf("{");
+	for (slot = 0; slot < WAIT_SLOTS; slot++) {
+		if (!ns[slot])
+			continue;
+		print_slot_name(sep, slot);
+		printf("%.3f", ns[slot] / NSEC_PER_MSEC);
+		sep = ",";
+	}
+	printf("}");
+}
+
 /*
- * Print where the time of this interval went. For one thread, on_cpu_ms,
- * runnable_delay_ms and blocked_ms add up to elapsed_ms.
+ * Print where the time of this interval went. on_cpu_ms, runnable_delay_ms and
+ * blocked_ms add up to alive_ms, the sum of the lifetimes of the threads. For
+ * one thread that runs during the whole interval, this is also elapsed_ms.
  */
 static void print_times(const struct time_stats *t, __u64 cpu_time_ns,
 			__u64 elapsed_ns)
 {
-	const char *sep = "";
-	__u64 blocked_ns = 0;
-	int slot;
-
-	for (slot = 0; slot < BLOCKED_SLOTS; slot++)
-		blocked_ns += t->blocked_ns[slot];
+	__u64 runnable_ns = sum_slots(t->runnable_ns);
+	__u64 blocked_ns = sum_slots(t->blocked_ns);
 
 	printf(",\"elapsed_ms\":%.3f", elapsed_ns / NSEC_PER_MSEC);
+	printf(",\"alive_ms\":%.3f", t->alive_ns / NSEC_PER_MSEC);
 	printf(",\"cpu_time_ms\":%.3f", cpu_time_ns / NSEC_PER_MSEC);
 	printf(",\"cpu_percent\":%.1f", 100.0 * t->on_cpu_ns / elapsed_ns);
 	printf(",\"context_switches\":%llu",
 	       (unsigned long long)t->context_switches);
 	printf(",\"on_cpu_ms\":%.3f", t->on_cpu_ns / NSEC_PER_MSEC);
 	printf(",\"off_cpu_time_ms\":%.3f",
-	       (t->runnable_ns + blocked_ns) / NSEC_PER_MSEC);
-	printf(",\"runnable_delay_ms\":%.3f", t->runnable_ns / NSEC_PER_MSEC);
+	       (runnable_ns + blocked_ns) / NSEC_PER_MSEC);
+	printf(",\"runnable_delay_ms\":%.3f", runnable_ns / NSEC_PER_MSEC);
+	printf(",\"runnable_in_ms\":");
+	print_slots(t->runnable_ns);
 	printf(",\"blocked_ms\":%.3f", blocked_ns / NSEC_PER_MSEC);
-
-	printf(",\"blocked_in_ms\":{");
-	for (slot = 0; slot < BLOCKED_SLOTS; slot++) {
-		if (!t->blocked_ns[slot])
-			continue;
-		print_slot_name(sep, slot);
-		printf("%.3f", t->blocked_ns[slot] / NSEC_PER_MSEC);
-		sep = ",";
-	}
-	printf("}");
+	printf(",\"blocked_in_ms\":");
+	print_slots(t->blocked_ns);
 }
 
 /* A process can have any name, even one that would break the JSON. */
@@ -485,6 +569,26 @@ static void print_current_wait(const struct current_wait *wait)
 		print_futex_name(wait->reason.futex_slot);
 	}
 	printf("}");
+}
+
+static void print_current_call(const struct current_call *call)
+{
+	const struct running_syscall *info = &call->info;
+	__u64 off_cpu_ns = info->blocked_ns + info->runnable_ns;
+
+	if (!call->tid) {
+		printf(",\"current_call\":null");
+		return;
+	}
+
+	printf(",\"current_call\":{\"tid\":%u,", call->tid);
+	print_slot_name("\"age_ms\":{", info->call.slot);
+	printf("%.3f}", call->age_ns / NSEC_PER_MSEC);
+	printf(",\"age_is_minimum\":%s", info->partial ? "true" : "false");
+	printf(",\"on_cpu_ms\":%.3f",
+	       ns_between(off_cpu_ns, call->age_ns) / NSEC_PER_MSEC);
+	printf(",\"runnable_ms\":%.3f", info->runnable_ns / NSEC_PER_MSEC);
+	printf(",\"blocked_ms\":%.3f}", info->blocked_ns / NSEC_PER_MSEC);
 }
 
 /* Print who ended the waits that ended in this interval. */
@@ -554,6 +658,7 @@ int main(int argc, char **argv)
 	struct time_stats times, time_delta;
 	struct waker_table wakers = {0};
 	struct current_wait wait;
+	struct current_call call;
 	struct syscall_stats prev = {0}, cur, delta;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
@@ -587,8 +692,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to open BPF object\n");
 		goto out;
 	}
-	skel->rodata->target_tgid = pid;
 	skel->rodata->futex_nr = SYS_futex;
+	/* for_each_thread() runs these two. */
+	bpf_program__set_autoattach(skel->progs.find_target, false);
+	bpf_program__set_autoattach(skel->progs.scan_threads, false);
 
 	err = observer_bpf__load(skel);
 	if (!err)
@@ -600,10 +707,16 @@ int main(int argc, char **argv)
 	}
 
 	prev_ns = now_ns();
-	err = scan_threads(skel->links.scan_threads);
+	err = for_each_thread(skel->progs.find_target, pid);
+	if (!err)
+		err = for_each_thread(skel->progs.scan_threads, pid);
 	if (err) {
 		fprintf(stderr, "Failed to find the existing threads: %s\n",
 			strerror(-err));
+		goto out;
+	}
+	if (!skel->bss->target_tgid) {
+		fprintf(stderr, "There is no process with PID %d\n", pid);
 		goto out;
 	}
 
@@ -627,8 +740,7 @@ int main(int argc, char **argv)
 		prev = cur;
 
 		sample_ns = now_ns();
-		err = read_times(skel->maps.threads, &exited_times, &times,
-				 &wait);
+		err = read_times(skel, &exited_times, &times, &wait, &call);
 		if (err) {
 			fprintf(stderr, "Failed to read thread times: %s\n",
 				strerror(-err));
@@ -654,6 +766,7 @@ int main(int argc, char **argv)
 		       (long long)time(NULL), pid);
 		print_times(&time_delta, times.on_cpu_ns, sample_ns - prev_ns);
 		print_current_wait(&wait);
+		print_current_call(&call);
 		print_wakers(&wakers);
 		print_syscalls(&delta);
 		printf("}\n");

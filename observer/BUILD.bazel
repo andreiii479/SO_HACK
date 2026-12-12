@@ -16,6 +16,7 @@ genrule(
     ],
 )
 
+# -fms-extensions: vmlinux.h needs it since Linux 7.0 (unnamed structure members).
 genrule(
     name = "observer_bpf_o",
     srcs = [
@@ -24,7 +25,7 @@ genrule(
         ":vmlinux_h",
     ],
     outs = ["observer.bpf.o"],
-    cmd = "clang -g -O2 -target bpf -I$(RULEDIR) -c $(location observer.bpf.c) -o $@",
+    cmd = "clang -g -O2 -target bpf -fms-extensions -Wno-microsoft-anon-tag -I$(RULEDIR) -c $(location observer.bpf.c) -o $@",
 )
 
 genrule(

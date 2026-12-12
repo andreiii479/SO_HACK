@@ -4,6 +4,8 @@
 #   ipc:      shm | unix | net
 #   role:     consumer (default) | producer
 # Output:     results/<workload>-<ipc>-<role>.json (one JSON object per line)
+#             results/io-intensive-<ipc>-latency.txt (the latency of each update,
+#             in ns, only for the io-intensive consumers)
 #             An existing file is replaced only if the run succeeds.
 #
 # The observed program is paused until the observer is attached, so even very
@@ -166,5 +168,10 @@ ps -p "$observer" >/dev/null ||
 grep -q '"syscall_count":[1-9]' "$stats" ||
 	fail "The observer captured no syscalls"
 
+if [ "$workload-$role" = io-intensive-consumer ]; then
+	# The next run overwrites updates.log, so keep the part that we need.
+	sed -E 's/.*latency: ([0-9]+) ns.*/\1/' updates.log \
+		>"$root/results/$workload-$ipc-latency.txt"
+fi
 mv "$stats" "$out"
 echo "Observer output: $out ($(wc -l <"$out") samples)"

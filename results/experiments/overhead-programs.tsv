@@ -1,0 +1,8 @@
+# Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic, 4 CPUs, 2026-12-12, programs on CPUs 1 and 2
+on_sys_enter	5003248	70
+on_sys_exit	5003266	72
+on_thread_exit	9	322
+on_sched_switch	648	73
+on_sched_waking	329	204
+on_sched_wakeup	329	112
+on_sched_wakeup_new	9	117

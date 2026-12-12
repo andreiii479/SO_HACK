@@ -26,14 +26,14 @@ _Static_assert((SYSCALL_SLOTS & (SYSCALL_SLOTS - 1)) == 0,
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-const volatile __u32 target_tgid;
+/*
+ * The observed process, as the kernel numbers it. The PID on the command line
+ * can be different (in a container or in WSL), so find_target looks it up. Until
+ * then it is 0, and the other programs do nothing.
+ */
+__u32 target_tgid;
 /* The number of the futex call; it depends on the architecture. */
 const volatile __u32 futex_nr;
-
-struct running_syscall {
-	__u64 start; /* entry time, ns */
-	struct wait_reason call;
-};
 
 /* The system call each thread is in */
 struct {
@@ -75,9 +75,10 @@ bool map_full;
 const struct thread_time new_thread = {};
 static struct thread_time found_thread;
 
-static __always_inline bool is_target(__u64 pid_tgid)
+static __always_inline bool is_target(__u32 tgid)
 {
-	return (pid_tgid >> 32) == target_tgid;
+	/* 0 is also the number of the idle tasks. */
+	return target_tgid && tgid == target_tgid;
 }
 
 static __always_inline struct syscall_stats *this_cpu_stats(void)
@@ -142,43 +143,67 @@ static __always_inline struct thread_time *get_thread(__u32 tid)
 	return thread;
 }
 
-/* Add the time spent in the current state to its total, then change it. */
-static __always_inline void change_state(struct thread_time *thread,
+/* The system call that a thread of the target is in, or NULL. */
+static __always_inline struct running_syscall *get_call(__u32 tid)
+{
+	__u64 pid_tgid = (__u64)target_tgid << 32 | tid;
+
+	return bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+}
+
+/*
+ * Add the time spent in the current state to the totals of the thread and of its
+ * system call, then change the state.
+ */
+static __always_inline void change_state(struct thread_time *thread, __u32 tid,
 					 enum thread_state state, __u64 now)
 {
 	struct time_stats *times = &thread->times;
-	__u32 slot = thread->wait.slot;
+	struct running_syscall *running;
 	__u64 elapsed = 0;
+	__u32 slot;
 
 	/* Clocks of different CPUs can be a few ns apart. */
 	if (now > thread->since)
 		elapsed = now - thread->since;
 
-	if (thread->state == THREAD_ON_CPU)
+	if (thread->state == THREAD_NEW) {
+		thread->start = now;
+	} else if (thread->state == THREAD_ON_CPU) {
 		times->on_cpu_ns += elapsed;
-	else if (thread->state == THREAD_RUNNABLE)
-		times->runnable_ns += elapsed;
-	else if (thread->state == THREAD_BLOCKED && slot < BLOCKED_SLOTS)
-		times->blocked_ns[slot] += elapsed;
+	} else if (thread->state == THREAD_RUNNABLE) {
+		running = get_call(tid);
+		slot = running ? running->call.slot : WAIT_NO_SYSCALL;
+		if (slot < WAIT_SLOTS)
+			times->runnable_ns[slot] += elapsed;
+		if (running)
+			running->runnable_ns += elapsed;
+	} else if (thread->state == THREAD_BLOCKED) {
+		running = get_call(tid);
+		slot = thread->wait.slot;
+		if (slot < WAIT_SLOTS)
+			times->blocked_ns[slot] += elapsed;
+		if (running)
+			running->blocked_ns += elapsed;
+	}
 
 	thread->since = now;
 	thread->state = state;
 }
 
 /* What a thread that has just stopped running is waiting in. */
-static __always_inline struct wait_reason wait_reason(struct task_struct *task,
+static __always_inline struct wait_reason wait_reason(__u32 tid,
 						      unsigned int task_state)
 {
-	__u64 pid_tgid = (__u64)task->tgid << 32 | task->pid;
-	struct wait_reason reason = { .slot = BLOCKED_NO_SYSCALL };
+	struct wait_reason reason = { .slot = WAIT_NO_SYSCALL };
 	struct running_syscall *running;
 
 	if (task_state & (__TASK_STOPPED | __TASK_TRACED)) {
-		reason.slot = BLOCKED_STOPPED;
+		reason.slot = WAIT_STOPPED;
 		return reason;
 	}
 
-	running = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	running = get_call(tid);
 	if (running)
 		reason = running->call;
 	return reason;
@@ -252,7 +277,7 @@ int on_sys_enter(struct trace_event_raw_sys_enter *ctx)
 	struct running_syscall running = {};
 	struct syscall_stats *s;
 
-	if (!is_target(pid_tgid))
+	if (!is_target(pid_tgid >> 32))
 		return 0;
 
 	running.call = describe_call(ctx->id, ctx->args[1]);
@@ -285,7 +310,7 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	__u32 bucket;
 	__u32 slot;
 
-	if (!is_target(pid_tgid))
+	if (!is_target(pid_tgid >> 32))
 		return 0;
 
 	s = this_cpu_stats();
@@ -295,9 +320,11 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (ctx->ret < 0)
 		s->errors++;
 
+	/* Without the real entry time, there is no duration either. */
 	running = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
-	if (!running) {
+	if (!running || running->partial) {
 		s->unmatched_exits++;
+		bpf_map_delete_elem(&syscall_start, &pid_tgid);
 		return 0;
 	}
 
@@ -328,14 +355,14 @@ int on_thread_exit(void *ctx)
 	struct thread_time *thread;
 	__u32 tid = pid_tgid;
 
-	if (!is_target(pid_tgid))
+	if (!is_target(pid_tgid >> 32))
 		return 0;
 
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
 	thread = bpf_map_lookup_elem(&threads, &tid);
 	if (thread)
-		change_state(thread, THREAD_EXITED, bpf_ktime_get_ns());
+		change_state(thread, tid, THREAD_EXITED, bpf_ktime_get_ns());
 
 	return 0;
 }
@@ -345,9 +372,10 @@ SEC("tp_btf/sched_switch")
 int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 	     struct task_struct *next, unsigned int prev_state)
 {
-	bool from_target = prev->tgid == target_tgid;
-	bool to_target = next->tgid == target_tgid;
+	bool from_target = is_target(prev->tgid);
+	bool to_target = is_target(next->tgid);
 	struct thread_time *thread;
+	__u32 tid;
 	__u64 now;
 
 	if (!from_target && !to_target)
@@ -356,23 +384,25 @@ int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 	now = bpf_ktime_get_ns();
 
 	if (from_target) {
-		thread = get_thread(prev->pid);
+		tid = prev->pid;
+		thread = get_thread(tid);
 		if (thread && thread->state != THREAD_EXITED) {
 			thread->times.context_switches++;
 			/* A preempted thread is ready, whatever its state. */
 			if (preempt || prev_state == TASK_RUNNING) {
-				change_state(thread, THREAD_RUNNABLE, now);
+				change_state(thread, tid, THREAD_RUNNABLE, now);
 			} else {
-				change_state(thread, THREAD_BLOCKED, now);
-				thread->wait = wait_reason(prev, prev_state);
+				change_state(thread, tid, THREAD_BLOCKED, now);
+				thread->wait = wait_reason(tid, prev_state);
 			}
 		}
 	}
 
 	if (to_target) {
-		thread = get_thread(next->pid);
+		tid = next->pid;
+		thread = get_thread(tid);
 		if (thread && thread->state != THREAD_EXITED)
-			change_state(thread, THREAD_ON_CPU, now);
+			change_state(thread, tid, THREAD_ON_CPU, now);
 	}
 
 	return 0;
@@ -388,7 +418,7 @@ int BPF_PROG(on_sched_waking, struct task_struct *task)
 	struct thread_time *thread;
 	__u32 tid = task->pid;
 
-	if (task->tgid != target_tgid)
+	if (!is_target(task->tgid))
 		return 0;
 
 	thread = bpf_map_lookup_elem(&threads, &tid);
@@ -411,7 +441,7 @@ int BPF_PROG(on_sched_wakeup, struct task_struct *task)
 	__u32 tid = task->pid;
 	__u64 now;
 
-	if (task->tgid != target_tgid)
+	if (!is_target(task->tgid))
 		return 0;
 
 	/* A thread can also be woken before it had time to stop running. */
@@ -419,7 +449,7 @@ int BPF_PROG(on_sched_wakeup, struct task_struct *task)
 	if (thread && thread->state == THREAD_BLOCKED) {
 		now = bpf_ktime_get_ns();
 		count_wait(thread, now);
-		change_state(thread, THREAD_RUNNABLE, now);
+		change_state(thread, tid, THREAD_RUNNABLE, now);
 	}
 
 	return 0;
@@ -429,13 +459,14 @@ SEC("tp_btf/sched_wakeup_new")
 int BPF_PROG(on_sched_wakeup_new, struct task_struct *task)
 {
 	struct thread_time *thread;
+	__u32 tid = task->pid;
 
-	if (task->tgid != target_tgid)
+	if (!is_target(task->tgid))
 		return 0;
 
-	thread = get_thread(task->pid);
+	thread = get_thread(tid);
 	if (thread && thread->state == THREAD_NEW)
-		change_state(thread, THREAD_RUNNABLE, bpf_ktime_get_ns());
+		change_state(thread, tid, THREAD_RUNNABLE, bpf_ktime_get_ns());
 
 	return 0;
 }
@@ -453,7 +484,7 @@ struct pt_regs___arm64 {
 
 static __always_inline struct wait_reason saved_call(struct task_struct *task)
 {
-	struct wait_reason none = { .slot = BLOCKED_NO_SYSCALL };
+	struct wait_reason none = { .slot = WAIT_NO_SYSCALL };
 	void *regs = (void *)bpf_task_pt_regs(task);
 	struct pt_regs___arm64 *arm64 = regs;
 	struct pt_regs___x86 *x86 = regs;
@@ -472,22 +503,42 @@ static __always_inline struct wait_reason saved_call(struct task_struct *task)
 }
 
 /*
- * Find the state of the threads that already exist. main.c runs this once,
- * after the other programs are attached. Without it, a thread that never
- * changes its state (blocked forever, or alone on a CPU) would not be seen.
+ * main.c runs the next two programs once, in this order, for each thread of the
+ * process given on the command line. The first one starts all the others.
+ */
+SEC("iter/task")
+int find_target(struct bpf_iter__task *ctx)
+{
+	struct task_struct *task = ctx->task;
+
+	if (task && !task->exit_state)
+		target_tgid = task->tgid;
+
+	return 0;
+}
+
+/*
+ * Find the state of the threads that already exist. Without this, a thread that
+ * never changes its state (blocked forever, or alone on a CPU) would not be
+ * seen.
  */
 SEC("iter/task")
 int scan_threads(struct bpf_iter__task *ctx)
 {
 	struct task_struct *task = ctx->task;
+	struct running_syscall running = {};
 	__u32 task_state;
+	__u64 pid_tgid;
+	__u64 now;
 	__u32 tid;
 
-	if (!task || task->tgid != target_tgid || task->exit_state)
+	if (!task || !is_target(task->tgid) || task->exit_state)
 		return 0;
 
 	tid = task->pid;
+	pid_tgid = (__u64)task->tgid << 32 | tid;
 	task_state = task->__state;
+	now = bpf_ktime_get_ns();
 
 	if (task->on_cpu) {
 		found_thread.state = THREAD_ON_CPU;
@@ -497,11 +548,20 @@ int scan_threads(struct bpf_iter__task *ctx)
 		found_thread.state = THREAD_BLOCKED;
 		found_thread.wait = saved_call(task);
 		if (task_state & (__TASK_STOPPED | __TASK_TRACED))
-			found_thread.wait.slot = BLOCKED_STOPPED;
+			found_thread.wait.slot = WAIT_STOPPED;
+
+		if (found_thread.wait.slot < SYSCALL_SLOTS) {
+			running.start = now;
+			running.partial = 1;
+			running.call = found_thread.wait;
+			bpf_map_update_elem(&syscall_start, &pid_tgid, &running,
+					    BPF_NOEXIST);
+		}
 	}
 
 	/* If a scheduler event already added the thread, it knows better. */
-	found_thread.since = bpf_ktime_get_ns();
+	found_thread.start = now;
+	found_thread.since = now;
 	bpf_map_update_elem(&threads, &tid, &found_thread, BPF_NOEXIST);
 
 	return 0;
