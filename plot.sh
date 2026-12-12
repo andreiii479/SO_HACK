@@ -6,6 +6,7 @@
 # Output: plots/calls-vs-time.png  one run: which syscalls are frequent, which slow
 #         plots/syscall-time.png   io-intensive: time spent in each kind of syscall
 #         plots/histogram.png      all runs: how long the syscalls take
+#         plots/time.png           all runs: running, or waiting for what
 #
 # Missing or unusable result files are skipped with a message.
 
@@ -37,6 +38,11 @@ has_breakdown() {
 
 has_calls() {
 	[ -f "$1" ] && jq -es 'any(.syscall_count > 0)' "$1" >/dev/null
+}
+
+# Files made before the time accounting was added have no "on_cpu_ms".
+has_times() {
+	[ -f "$1" ] && jq -es 'any(has("on_cpu_ms"))' "$1" >/dev/null
 }
 
 # Run gnuplot on the script from stdin, with the settings shared by all charts.
@@ -235,6 +241,80 @@ plot_histogram() {
 	EOF
 }
 
+# Chart 4: where the time of every program goes, as a share of its run time.
+plot_time() {
+	local out=time.png row=0 workload ipc role run
+
+	: >"$tmp/state.tsv"
+	: >"$tmp/state-rows.tsv"
+	: >"$tmp/state-groups.tsv"
+	for workload in market-data cpu-intensive io-intensive; do
+		printf '%s\t%s\n' "$row" "$workload" >>"$tmp/state-groups.tsv"
+		row=$((row + 1))
+		for ipc in shm unix net; do
+			for role in consumer producer; do
+				run=$workload-$ipc-$role
+				if ! has_times "$results/$run.json"; then
+					skip "$out" "$run (no time accounting)"
+					continue
+				fi
+
+				# The pause and accept are left out: they only wait
+				# for run.sh.
+				# Columns: row, start, end, kind (1-6), in %, run
+				# time in ms
+				jq -rs --argjson row "$row" '
+					def kind: if . == "fsync" then 2
+						elif . == "futex" then 3
+						elif IN("sendto", "recvfrom", "readv",
+							"writev", "connect") then 4
+						else 5 end;
+					reduce (.[].blocked_in_ms | to_entries[]
+						| select(.key | IN("stopped", "accept") | not)
+					) as $e ([(map(.on_cpu_ms) | add),
+						(map(.runnable_delay_ms) | add), 0, 0, 0, 0];
+						.[$e.key | kind] += $e.value)
+					| add as $ms | map(100 * . / $ms) | . as $t
+					| range(6) | select($t[.] > 0)
+					| [$row, ($t[:.] | add // 0), ($t[:. + 1] | add),
+					   . + 1, $ms] | @tsv
+				' "$results/$run.json" >>"$tmp/state.tsv"
+				printf '%s\t%s %s\t%s\n' "$row" "$ipc" "$role" \
+					"$(tail -n 1 "$tmp/state.tsv" | cut -f 5)" \
+					>>"$tmp/state-rows.tsv"
+				row=$((row + 1))
+			done
+		done
+	done
+	[ -s "$tmp/state.tsv" ] || return 0
+
+	draw "$out" 760 $((140 + 23 * row)) <<-'EOF'
+		# The waits have the same colors as in syscall-time.png.
+		color(k) = word("#404040 #b5179e #257de0 #f47230 #00b894 #b4b4b4", k)
+		kinds = "'on-CPU' 'waiting for a CPU' 'blocked: fsync (disk)' \
+			'blocked: futex (shm)' 'blocked: sockets' 'blocked: others'"
+		duration(ms) = ms < 1000 ? sprintf("%.1f ms", ms) : sprintf("%.1f s", ms / 1000)
+		stats dir."state-rows.tsv" using 1 name "R" nooutput
+		set title "Where the time of each program goes (share of its run time)"
+		set key maxcols 3
+		set ytics textcolor rgb ink
+		set yrange [R_max + 0.6:-0.6]
+		# Labels outside the range are not drawn, so leave room for the times.
+		set xrange [0:115]
+		set xtics 0, 20, 100
+		set format x "%g%%"
+		set grid xtics lt 1 lc rgb grid lw 0.5
+		plot for [k = 1:6] dir."state.tsv" using \
+			($4 == k ? ($2 + $3) / 2 : NaN):1:2:3:($1 - 0.32):($1 + 0.32) \
+			with boxxyerror lc rgb color(k) title word(kinds, k), \
+			dir."state-rows.tsv" using (101.5):1:(duration($3)):ytic(2) \
+			with labels left textcolor rgb muted notitle, \
+			dir."state-groups.tsv" using (0):1:2 \
+			with labels left textcolor rgb ink font ",12" notitle
+	EOF
+}
+
 plot_calls_vs_time
 plot_syscall_time
 plot_histogram
+plot_time

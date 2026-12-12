@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
 #include <linux/types.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -25,6 +26,40 @@ static const char *const slot_names[BLOCKED_SLOTS] = {
 	[SYSCALL_OTHER] = "other",
 	[BLOCKED_NO_SYSCALL] = "no_syscall",
 	[BLOCKED_STOPPED] = "stopped",
+};
+
+static const char *const futex_names[FUTEX_COMMANDS] = {
+	[FUTEX_WAIT] = "FUTEX_WAIT",
+	[FUTEX_WAKE] = "FUTEX_WAKE",
+	[FUTEX_REQUEUE] = "FUTEX_REQUEUE",
+	[FUTEX_CMP_REQUEUE] = "FUTEX_CMP_REQUEUE",
+	[FUTEX_WAKE_OP] = "FUTEX_WAKE_OP",
+	[FUTEX_LOCK_PI] = "FUTEX_LOCK_PI",
+	[FUTEX_UNLOCK_PI] = "FUTEX_UNLOCK_PI",
+	[FUTEX_TRYLOCK_PI] = "FUTEX_TRYLOCK_PI",
+	[FUTEX_WAIT_BITSET] = "FUTEX_WAIT_BITSET",
+	[FUTEX_WAKE_BITSET] = "FUTEX_WAKE_BITSET",
+	[FUTEX_WAIT_REQUEUE_PI] = "FUTEX_WAIT_REQUEUE_PI",
+	[FUTEX_CMP_REQUEUE_PI] = "FUTEX_CMP_REQUEUE_PI",
+	[FUTEX_LOCK_PI2] = "FUTEX_LOCK_PI2",
+};
+
+/* The wait that has lasted the longest and has not ended yet. */
+struct current_wait {
+	__u32 tid; /* 0 if no thread is blocked */
+	struct wait_reason reason;
+	__u64 ns;
+};
+
+struct waker_entry {
+	struct waker_key key;
+	struct waker_stats total;
+	struct waker_stats delta; /* in the last interval */
+};
+
+struct waker_table {
+	struct waker_entry entries[MAX_WAKERS];
+	int count;
 };
 
 static volatile sig_atomic_t stopping;
@@ -76,7 +111,7 @@ static void entry_sub(struct syscall_entry *dst,
 static void stats_add(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
-	int b, nr;
+	int b, nr, op;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] += src->duration_hist[b];
@@ -87,13 +122,16 @@ static void stats_add(struct syscall_stats *dst,
 
 	for (nr = 0; nr < SYSCALL_SLOTS; nr++)
 		entry_add(&dst->by_syscall[nr], &src->by_syscall[nr]);
+
+	for (op = 0; op < FUTEX_SLOTS; op++)
+		dst->futex_ops[op] += src->futex_ops[op];
 }
 
 static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
-	int b, nr;
+	int b, nr, op;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] -= src->duration_hist[b];
@@ -104,6 +142,9 @@ static void stats_sub(struct syscall_stats *dst,
 
 	for (nr = 0; nr < SYSCALL_SLOTS; nr++)
 		entry_sub(&dst->by_syscall[nr], &src->by_syscall[nr]);
+
+	for (op = 0; op < FUTEX_SLOTS; op++)
+		dst->futex_ops[op] -= src->futex_ops[op];
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -164,15 +205,15 @@ static void time_sub(struct time_stats *dst, const struct time_stats *src)
 
 /*
  * Read one thread and add its current state, which has not ended yet, to its
- * totals. Otherwise a long wait would be invisible until it ends.
+ * totals. Otherwise a long wait would be invisible until it ends. current_ns is
+ * the duration of that state so far.
  */
 static int read_thread(const struct bpf_map *map, __u32 tid,
-		       struct thread_time *thread)
+		       struct thread_time *thread, __u64 *current_ns)
 {
 	struct time_stats *times = &thread->times;
 	struct thread_time copy;
 	__u64 now = now_ns();
-	__u64 elapsed;
 	int err;
 
 	/*
@@ -192,33 +233,33 @@ static int read_thread(const struct bpf_map *map, __u32 tid,
 		return err;
 
 	/* The state may have started after we read the clock. */
-	if (now <= thread->since)
-		return 0;
-	elapsed = now - thread->since;
+	*current_ns = now > thread->since ? now - thread->since : 0;
 
 	if (thread->state == THREAD_ON_CPU)
-		times->on_cpu_ns += elapsed;
+		times->on_cpu_ns += *current_ns;
 	else if (thread->state == THREAD_RUNNABLE)
-		times->runnable_ns += elapsed;
+		times->runnable_ns += *current_ns;
 	else if (thread->state == THREAD_BLOCKED)
-		times->blocked_ns[thread->blocked_slot] += elapsed;
+		times->blocked_ns[thread->wait.slot] += *current_ns;
 
 	return 0;
 }
 
 /*
- * Sum the times of all threads into total. Finished threads are moved from the
- * map to exited.
+ * Sum the times of all threads into total and find the longest current wait.
+ * Finished threads are moved from the map to exited.
  */
 static int read_times(const struct bpf_map *map, struct time_stats *exited,
-		      struct time_stats *total)
+		      struct time_stats *total, struct current_wait *wait)
 {
 	struct thread_time thread;
+	__u64 current_ns;
 	__u32 tid, next;
 	int key_err;
 	int err;
 
 	*total = *exited;
+	memset(wait, 0, sizeof(*wait));
 
 	key_err = bpf_map__get_next_key(map, NULL, &next, sizeof(next));
 	while (!key_err) {
@@ -226,10 +267,16 @@ static int read_times(const struct bpf_map *map, struct time_stats *exited,
 		/* Before the delete: a missing key restarts the iteration. */
 		key_err = bpf_map__get_next_key(map, &tid, &next, sizeof(next));
 
-		err = read_thread(map, tid, &thread);
+		err = read_thread(map, tid, &thread, &current_ns);
 		if (err)
 			return err;
 		time_add(total, &thread.times);
+
+		if (thread.state == THREAD_BLOCKED && current_ns > wait->ns) {
+			wait->tid = tid;
+			wait->reason = thread.wait;
+			wait->ns = current_ns;
+		}
 
 		if (thread.state == THREAD_EXITED) {
 			time_add(exited, &thread.times);
@@ -240,6 +287,48 @@ static int read_times(const struct bpf_map *map, struct time_stats *exited,
 	}
 
 	return key_err == -ENOENT ? 0 : key_err;
+}
+
+static struct waker_entry *find_waker(struct waker_table *table,
+				      const struct waker_key *key)
+{
+	struct waker_entry *entry;
+	int i;
+
+	for (i = 0; i < table->count; i++)
+		if (!memcmp(&table->entries[i].key, key, sizeof(*key)))
+			return &table->entries[i];
+
+	/* The map has at most MAX_WAKERS keys and none is ever deleted. */
+	entry = &table->entries[table->count++];
+	memset(entry, 0, sizeof(*entry));
+	entry->key = *key;
+	return entry;
+}
+
+static int read_wakers(const struct bpf_map *map, struct waker_table *table)
+{
+	struct waker_key *prev = NULL;
+	struct waker_entry *entry;
+	struct waker_stats total;
+	struct waker_key key;
+	int err;
+
+	while (!(err = bpf_map__get_next_key(map, prev, &key, sizeof(key)))) {
+		prev = &key;
+		err = bpf_map__lookup_elem(map, &key, sizeof(key), &total,
+					   sizeof(total), 0);
+		if (err)
+			return err;
+
+		entry = find_waker(table, &key);
+		entry->delta.waits = total.waits - entry->total.waits;
+		entry->delta.blocked_ns =
+			total.blocked_ns - entry->total.blocked_ns;
+		entry->total = total;
+	}
+
+	return err == -ENOENT ? 0 : err;
 }
 
 /* Run the scan_threads BPF program, which adds the existing threads. */
@@ -355,6 +444,95 @@ static void print_times(const struct time_stats *t, __u64 cpu_time_ns,
 	printf("}");
 }
 
+/* A process can have any name, even one that would break the JSON. */
+static void print_comm(const char *comm)
+{
+	int i;
+
+	for (i = 0; i < COMM_LEN && comm[i]; i++) {
+		unsigned char c = comm[i];
+
+		if (c == '"' || c == '\\')
+			printf("\\%c", c);
+		else
+			putchar(c < 0x20 || c > 0x7e ? '?' : c);
+	}
+}
+
+static void print_futex_name(int slot)
+{
+	int command = slot & (FUTEX_COMMANDS - 1);
+
+	if (futex_names[command])
+		printf("\"%s", futex_names[command]);
+	else
+		printf("\"FUTEX_%d", command);
+	printf("%s\"", slot & FUTEX_SLOT_PRIVATE ? "_PRIVATE" : "");
+}
+
+static void print_current_wait(const struct current_wait *wait)
+{
+	if (!wait->tid) {
+		printf(",\"current_wait\":null");
+		return;
+	}
+
+	printf(",\"current_wait\":{\"tid\":%u,", wait->tid);
+	print_slot_name("\"blocked_in_ms\":{", wait->reason.slot);
+	printf("%.3f}", wait->ns / NSEC_PER_MSEC);
+	if (wait->reason.slot == SYS_futex) {
+		printf(",\"futex_op\":");
+		print_futex_name(wait->reason.futex_slot);
+	}
+	printf("}");
+}
+
+/* Print who ended the waits that ended in this interval. */
+static void print_wakers(const struct waker_table *table)
+{
+	const char *sep = "";
+	int i;
+
+	printf(",\"woken_by\":[");
+	for (i = 0; i < table->count; i++) {
+		const struct waker_entry *e = &table->entries[i];
+
+		if (!e->delta.waits)
+			continue;
+
+		printf("%s{\"waker\":\"", sep);
+		if (e->key.waker.context == WAKER_INTERRUPT)
+			printf("interrupt");
+		else
+			print_comm(e->key.waker.comm);
+		if (e->key.waker.context == WAKER_SOFTIRQ)
+			printf(" (softirq)");
+		printf("\",\"waits\":%llu,",
+		       (unsigned long long)e->delta.waits);
+		print_slot_name("\"blocked_in_ms\":{", e->key.slot);
+		printf("%.3f}}", e->delta.blocked_ns / NSEC_PER_MSEC);
+		sep = ",";
+	}
+	printf("]");
+}
+
+static void print_futex_ops(const __u64 *ops)
+{
+	const char *sep = "";
+	int slot;
+
+	printf(",\"futex_ops\":{");
+	for (slot = 0; slot < FUTEX_SLOTS; slot++) {
+		if (!ops[slot])
+			continue;
+		printf("%s", sep);
+		print_futex_name(slot);
+		printf(":%llu", (unsigned long long)ops[slot]);
+		sep = ",";
+	}
+	printf("}");
+}
+
 static void print_syscalls(const struct syscall_stats *s)
 {
 	printf(",\"syscall_count\":%llu", hist_count(s->duration_hist));
@@ -367,12 +545,15 @@ static void print_syscalls(const struct syscall_stats *s)
 	print_hist(s->duration_hist);
 	printf(",\"syscalls\":");
 	print_by_syscall(s->by_syscall);
+	print_futex_ops(s->futex_ops);
 }
 
 int main(int argc, char **argv)
 {
 	struct time_stats prev_times = {0}, exited_times = {0};
 	struct time_stats times, time_delta;
+	struct waker_table wakers = {0};
+	struct current_wait wait;
 	struct syscall_stats prev = {0}, cur, delta;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
@@ -407,6 +588,7 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	skel->rodata->target_tgid = pid;
+	skel->rodata->futex_nr = SYS_futex;
 
 	err = observer_bpf__load(skel);
 	if (!err)
@@ -445,7 +627,8 @@ int main(int argc, char **argv)
 		prev = cur;
 
 		sample_ns = now_ns();
-		err = read_times(skel->maps.threads, &exited_times, &times);
+		err = read_times(skel->maps.threads, &exited_times, &times,
+				 &wait);
 		if (err) {
 			fprintf(stderr, "Failed to read thread times: %s\n",
 				strerror(-err));
@@ -455,14 +638,23 @@ int main(int argc, char **argv)
 		time_sub(&time_delta, &prev_times);
 		prev_times = times;
 
-		if (skel->bss->threads_full && !warned) {
-			fprintf(stderr, "Too many threads: times incomplete\n");
+		err = read_wakers(skel->maps.wakers, &wakers);
+		if (err) {
+			fprintf(stderr, "Failed to read the wakers: %s\n",
+				strerror(-err));
+			goto out;
+		}
+
+		if (skel->bss->map_full && !warned) {
+			fprintf(stderr, "Map full: times or wakers missing\n");
 			warned = true;
 		}
 
 		printf("{\"timestamp\":%lld,\"pid\":%d",
 		       (long long)time(NULL), pid);
 		print_times(&time_delta, times.on_cpu_ns, sample_ns - prev_ns);
+		print_current_wait(&wait);
+		print_wakers(&wakers);
 		print_syscalls(&delta);
 		printf("}\n");
 		fflush(stdout);

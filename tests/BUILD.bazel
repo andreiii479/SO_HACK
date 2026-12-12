@@ -4,3 +4,9 @@ cc_binary(
     name = "close-errors",
     srcs = ["close-errors.c"],
 )
+
+cc_binary(
+    name = "private-mutex",
+    srcs = ["private-mutex.c"],
+    linkopts = ["-pthread"],
+)
