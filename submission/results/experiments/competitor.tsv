@@ -1,0 +1,11 @@
+# Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic, 4 CPUs, 2026-12-12, programs on CPUs 1 and 2
+alone	4677.8	4676.9	0.2	0.6
+with a competitor	9509.8	4753.5	4752.6	0.5
+alone	4697.2	4695.4	0.1	1.5
+with a competitor	9522.5	4760.3	4758.9	0.5
+alone	4708.7	4707.8	0.1	0.5
+with a competitor	9556.8	4776.7	4777	0.5
+alone	4709.1	4708.2	0.2	0.5
+with a competitor	9556.6	4777.2	4776.5	0.5
+alone	4710.2	4709.2	0.1	0.6
+with a competitor	9551.6	4773.9	4774.6	0.5

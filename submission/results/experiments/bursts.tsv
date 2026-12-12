@@ -1,0 +1,32 @@
+# Ubuntu 25.04, Linux 6.14.0-37-generic, 24 CPUs, 2026-12-12, programs on CPUs 1 and 2
+# 1000 updates per second; in bursts: 500 at a time
+shm, evenly spaced	0.005419	0.3181	8.10439
+shm, in bursts	79.3114	160.213	184.169
+unix, evenly spaced	0.006337	0.017538	3.96123
+unix, in bursts	70.3593	139.342	151.702
+net, evenly spaced	0.010958	0.237858	7.90372
+net, in bursts	70.735	140.008	155.757
+shm, evenly spaced	0.005377	0.170261	8.18614
+shm, in bursts	69.905	138.495	150.631
+unix, evenly spaced	0.006305	0.023123	7.79351
+unix, in bursts	71.0224	140.793	167.126
+net, evenly spaced	0.011061	0.673712	8.26442
+net, in bursts	70.2465	138.175	150.853
+shm, evenly spaced	0.005365	0.268444	3.94288
+shm, in bursts	70.394	136.498	146.553
+unix, evenly spaced	0.006378	0.490521	8.06761
+unix, in bursts	70.22	136.379	149.809
+net, evenly spaced	0.010906	0.170389	8.13823
+net, in bursts	69.5966	135.872	151.604
+shm, evenly spaced	0.005393	0.223968	7.78569
+shm, in bursts	70.2441	136.878	153.823
+unix, evenly spaced	0.00628	0.378767	8.26353
+unix, in bursts	69.3525	136.037	150.285
+net, evenly spaced	0.010952	0.39721	8.26535
+net, in bursts	70.0779	136.265	147.342
+shm, evenly spaced	0.005434	0.015627	4.29483
+shm, in bursts	74.0292	146.755	152.18
+unix, evenly spaced	0.006248	0.18996	8.45874
+unix, in bursts	76.315	148.854	163.216
+net, evenly spaced	0.010937	0.424918	8.09449
+net, in bursts	69.6135	136.919	154.544

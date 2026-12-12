@@ -1,7 +1,10 @@
 #!/bin/bash
-# Draw the charts for REPORT.md from results/*.json.
+# Draw the charts from the results.
 #
-# Usage:  ./plot.sh
+# Usage:  ./plot.sh [RESULTS PLOTS]
+#         The folders to read and to write: results and plots by default. The
+#         charts in REPORT.md are in submission/plots, made from
+#         submission/results.
 # Needs:  jq, gnuplot (sudo apt install jq gnuplot-nox)
 # Output: plots/calls-vs-time.png  one run: which syscalls are frequent, which slow
 #         plots/syscall-time.png   io-intensive: time spent in each kind of syscall
@@ -24,9 +27,9 @@ for tool in jq gnuplot; do
 	}
 done
 
-root=$(cd "$(dirname "$0")" && pwd)
-results=$root/results
-plots=$root/plots
+cd "$(dirname "$0")"
+results=${1:-results}
+plots=${2:-plots}
 mkdir -p "$plots"
 
 tmp=$(mktemp -d)
@@ -74,7 +77,7 @@ draw() {
 		EOF
 		cat
 	} | gnuplot
-	echo "plots/$1"
+	echo "$plots/$1"
 }
 
 # Chart 1: the share of calls and the share of time of each syscall in one run.
@@ -144,7 +147,7 @@ plot_syscall_time() {
 				continue
 			fi
 
-			# accept is left out: it only waits for run.sh to start
+			# accept is left out: it only waits for run-one.sh to start
 			# the consumer.
 			# Columns: row, start, end, kind (1-4), in seconds
 			jq -rs --argjson row "$row" '
@@ -173,7 +176,7 @@ plot_syscall_time() {
 		stats dir."time-total.tsv" using 3 name "T" nooutput
 		stats dir."time-total.tsv" using 1 name "R" nooutput
 		set title "io-intensive: where the time inside system calls goes"
-		set xlabel "Seconds (without accept, which waits for run.sh)" \
+		set xlabel "Seconds (without accept, which waits for run-one.sh)" \
 			textcolor rgb muted offset 0,0.5
 		set ytics textcolor rgb ink
 		set yrange [R_max + 0.6:-0.6]
@@ -265,7 +268,7 @@ plot_time() {
 				fi
 
 				# The pause and accept are left out: they only wait
-				# for run.sh.
+				# for run-one.sh.
 				# Columns: row, start, end, kind (1-6), in %, run
 				# time in ms
 				jq -rs --argjson row "$row" '

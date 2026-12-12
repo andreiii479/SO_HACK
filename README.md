@@ -175,13 +175,22 @@ Build everything from the assignment directory, the one holding `MODULE.bazel`:
 bazel build //...
 ```
 
-Run a workload together with the observer:
+Build everything, make all 18 captures and draw the charts (about 5 minutes):
 
 ```console
-./run.sh <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]
+sudo apt install -y jq gnuplot-nox    # only for the charts and the checks
+./run.sh
 ```
 
-The script builds everything, starts the producer and the consumer, attaches the observer to the chosen process (`consumer` by default) and writes one JSON object per second to `results/<workload>-<ipc>-<role>.json`.
+The output goes to `results/` and `plots/`. The results and charts used in `REPORT.md` are separate copies, in `submission/`, and are not changed.
+
+Run only one workload together with the observer:
+
+```console
+./run-one.sh <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]
+```
+
+This script builds everything, starts the producer and the consumer, attaches the observer to the chosen process (`consumer` by default) and writes one JSON object per second to `results/<workload>-<ipc>-<role>.json`.
 Use these files for the analysis in `REPORT.md`.
 
 You can also run the binaries by hand (the producer must start first and input files are opened relative to the variant directory):

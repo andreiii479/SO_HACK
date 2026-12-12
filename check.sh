@@ -1,8 +1,11 @@
 #!/bin/bash
-# Check everything that can break: the observer, the captures and the report.
+# Check everything that can break: the observer, the submitted captures and the
+# report. Changes no files.
 #
 # Usage: ./check.sh [--no-tests]
-#   --no-tests: skip the tests of the observer, the only part that needs root
+#          --no-tests: skip the tests of the observer, the only part that needs root
+#        ./check.sh --captures FOLDER
+#          check only the captures in this folder, for example results
 # Needs: jq, gnuplot
 
 set -euo pipefail
@@ -55,6 +58,40 @@ capture_problems() {
 		end' "$1" 2>&1
 }
 
+# Check the 18 captures in a folder.
+check_captures() {
+	local workload ipc role file problems
+
+	echo "== Captures in $1"
+	for workload in market-data cpu-intensive io-intensive; do
+		for ipc in shm unix net; do
+			for role in consumer producer; do
+				file=$1/$workload-$ipc-$role.json
+				problems="the file is missing"
+				[ ! -f "$file" ] || problems=$(capture_problems "$file")
+				[ -z "$problems" ] || echo "$problems"
+				report "$([ -z "$problems" ]; echo $?)" "$file"
+			done
+		done
+	done
+	[ ! -f "$1/origin.txt" ] || cat "$1/origin.txt"
+}
+
+finish() {
+	echo
+	if [ $failed -eq 0 ]; then
+		echo PASS
+	else
+		echo FAIL
+	fi
+	exit $failed
+}
+
+if [ "${1:-}" = --captures ]; then
+	check_captures "${2:?which folder?}"
+	finish
+fi
+
 if [ "${1:-}" != --no-tests ]; then
 	for test in close-errors private-mutex known-answer; do
 		echo "== tests/$test.sh"
@@ -65,19 +102,7 @@ if [ "${1:-}" != --no-tests ]; then
 	echo
 fi
 
-echo "== Captures"
-for workload in market-data cpu-intensive io-intensive; do
-	for ipc in shm unix net; do
-		for role in consumer producer; do
-			file=results/$workload-$ipc-$role.json
-			problems="the file is missing"
-			[ ! -f "$file" ] || problems=$(capture_problems "$file")
-			[ -z "$problems" ] || echo "$problems"
-			report "$([ -z "$problems" ]; echo $?)" "$file"
-		done
-	done
-done
-[ ! -f results/origin.txt ] || cat results/origin.txt
+check_captures submission/results
 
 echo
 echo "== Report"
@@ -85,14 +110,11 @@ status=0
 ./tables.sh || status=1
 report $status "the tables in the report are made from these captures"
 status=0
-charts=$(./plot.sh 2>&1) || status=1
+# Only to see that they can be drawn: the submitted charts stay as they are.
+charts_dir=$(mktemp -d)
+trap 'rm -rf "$charts_dir"' EXIT
+charts=$(./plot.sh submission/results "$charts_dir" 2>&1) || status=1
 ! grep -E "^Skipped" <<<"$charts" || status=1
 report $status "plot.sh draws all the charts"
 
-echo
-if [ $failed -eq 0 ]; then
-	echo PASS
-else
-	echo FAIL
-fi
-exit $failed
+finish
