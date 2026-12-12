@@ -1,0 +1,240 @@
+#!/bin/bash
+# Draw the charts for REPORT.md from results/*.json.
+#
+# Usage:  ./plot.sh
+# Needs:  jq, gnuplot (sudo apt install jq gnuplot-nox)
+# Output: plots/calls-vs-time.png  one run: which syscalls are frequent, which slow
+#         plots/syscall-time.png   io-intensive: time spent in each kind of syscall
+#         plots/histogram.png      all runs: how long the syscalls take
+#
+# Missing or unusable result files are skipped with a message.
+
+set -euo pipefail
+
+for tool in jq gnuplot; do
+	command -v "$tool" >/dev/null || {
+		echo "Please install $tool" >&2
+		exit 1
+	}
+done
+
+root=$(cd "$(dirname "$0")" && pwd)
+results=$root/results
+plots=$root/plots
+mkdir -p "$plots"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+skip() {
+	echo "Skipped in $1: $2" >&2
+}
+
+# Files made before the per-syscall breakdown was added have no "syscalls".
+has_breakdown() {
+	[ -f "$1" ] && jq -es 'any(has("syscalls"))' "$1" >/dev/null
+}
+
+has_calls() {
+	[ -f "$1" ] && jq -es 'any(.syscall_count > 0)' "$1" >/dev/null
+}
+
+# Run gnuplot on the script from stdin, with the settings shared by all charts.
+# Usage: draw <output> <width> <height>
+draw() {
+	{
+		cat <<-EOF
+			set terminal pngcairo size 2*$2,2*$3 font "sans,11" \\
+				fontscale 2 linewidth 2 background "#ffffff"
+			set output "$plots/$1"
+			dir = "$tmp/"
+		EOF
+		cat <<-'EOF'
+			ink = "#191919"
+			muted = "#666666"
+			grid = "#e4e4e4"
+			set datafile separator "\t"
+			set style fill solid 1.0 border lc rgb "#ffffff"
+			set border 0
+			set tics scale 0 textcolor rgb muted
+			set title textcolor rgb ink noenhanced
+			set key bmargin center horizontal Left reverse samplen 1 \
+				textcolor rgb ink
+		EOF
+		cat
+	} | gnuplot
+	echo "plots/$1"
+}
+
+# Chart 1: the share of calls and the share of time of each syscall in one run.
+plot_calls_vs_time() {
+	local out=calls-vs-time.png run=io-intensive-shm-consumer
+	local file=$results/$run.json
+
+	has_breakdown "$file" || {
+		skip "$out" "$run (no per-syscall breakdown)"
+		return 0
+	}
+
+	# The three syscalls that take the most time, then all the others together.
+	# Columns: row, name, % of calls, % of time
+	jq -rs '
+		[.[].syscalls // {} | to_entries[]] | group_by(.key)
+		| map({name: .[0].key,
+		       calls: (map(.value.count) | add),
+		       time: (map(.value.total_us) | add)})
+		| sort_by(-.time)
+		| (map(.calls) | add) as $calls | (map(.time) | add) as $time
+		| .[:3] + (.[3:] | if length > 0 then
+			[{name: "\(length) others",
+			  calls: (map(.calls) | add),
+			  time: (map(.time) | add)}] else [] end)
+		| to_entries[]
+		| [.key, .value.name, 100 * .value.calls / $calls,
+		   100 * .value.time / $time] | @tsv
+	' "$file" >"$tmp/calls.tsv"
+
+	draw "$out" 760 270 <<-'EOF'
+		blue = "#257de0"
+		unset key
+		unset xtics
+		set ytics textcolor rgb ink
+		set yrange [3.6:-0.6]
+		set xrange [0:118]
+		set arrow from 0, graph 0 to 0, graph 1 nohead front lc rgb muted lw 0.5
+		percent(v) = v < 0.05 ? "< 0.1%" : sprintf("%.1f%%", v)
+		set multiplot layout 1,2 margins 0.11,0.98,0.04,0.74 spacing 0.12 \
+			title "io-intensive, shm consumer: frequent is not the same as slow" \
+			font ",12" textcolor rgb ink offset 0,-0.5
+		do for [col = 3:4] {
+			set title (col == 3 ? "Share of calls" : "Share of syscall time") \
+				textcolor rgb muted offset 0,-0.5
+			plot dir."calls.tsv" using \
+				(0):1:(0):(column(col)):($1 - 0.28):($1 + 0.28):ytic(2) \
+				with boxxyerror lc rgb blue, \
+				"" using (column(col) + 1.5):1:(percent(column(col))) \
+				with labels left textcolor rgb ink
+		}
+		unset multiplot
+	EOF
+}
+
+# Chart 2: the time spent in each kind of syscall by the io-intensive programs.
+plot_syscall_time() {
+	local out=syscall-time.png row=0 ipc role run
+
+	: >"$tmp/time.tsv"
+	: >"$tmp/time-total.tsv"
+	for role in consumer producer; do
+		for ipc in shm unix net; do
+			run=io-intensive-$ipc-$role
+			if ! has_breakdown "$results/$run.json"; then
+				skip "$out" "$run (no per-syscall breakdown)"
+				continue
+			fi
+
+			# accept is left out: it only waits for run.sh to start
+			# the consumer.
+			# Columns: row, start, end, kind (1-4), in seconds
+			jq -rs --argjson row "$row" '
+				def kind: if . == "fsync" then 0
+					elif . == "futex" then 1
+					elif . == "sendto" or . == "recvfrom" then 2
+					else 3 end;
+				reduce (.[].syscalls // {} | to_entries[]
+					| select(.key != "accept")) as $e ([0, 0, 0, 0];
+					.[$e.key | kind] += $e.value.total_us / 1e6)
+				| . as $t | range(4) | select($t[.] > 0)
+				| [$row, ($t[:.] | add // 0), ($t[:. + 1] | add), . + 1]
+				| @tsv
+			' "$results/$run.json" >>"$tmp/time.tsv"
+			printf '%s\t%s %s\t%s\n' "$row" "$ipc" "$role" \
+				"$(tail -n 1 "$tmp/time.tsv" | cut -f 3)" \
+				>>"$tmp/time-total.tsv"
+			row=$((row + 1))
+		done
+	done
+	[ "$row" -gt 0 ] || return 0
+
+	draw "$out" 760 $((150 + 34 * row)) <<-'EOF'
+		color(k) = word("#257de0 #f47230 #00b894 #b4b4b4", k)
+		kinds = "'fsync (disk)' 'futex (shm)' 'sendto, recvfrom (sockets)' others"
+		stats dir."time-total.tsv" using 3 name "T" nooutput
+		stats dir."time-total.tsv" using 1 name "R" nooutput
+		set title "io-intensive: where the time inside system calls goes"
+		set xlabel "Seconds (without accept, which waits for run.sh)" \
+			textcolor rgb muted offset 0,0.5
+		set ytics textcolor rgb ink
+		set yrange [R_max + 0.6:-0.6]
+		set xrange [0:T_max * 1.12]
+		set grid xtics lt 1 lc rgb grid lw 0.5
+		set style fill solid 1.0 border lc rgb "#ffffff"
+		plot for [k = 1:4] dir."time.tsv" using \
+			($4 == k ? ($2 + $3) / 2 : NaN):1:2:3:($1 - 0.3):($1 + 0.3) \
+			with boxxyerror lc rgb color(k) title word(kinds, k), \
+			dir."time-total.tsv" using ($3 + T_max * 0.012):1:(sprintf("%.2f s", $3)):ytic(2) \
+			with labels left textcolor rgb ink notitle
+	EOF
+}
+
+# Chart 3: the duration histogram of every run, as a share of its calls.
+plot_histogram() {
+	local out=histogram.png row=0 workload ipc role run
+
+	: >"$tmp/hist.tsv"
+	: >"$tmp/hist-rows.tsv"
+	: >"$tmp/hist-groups.tsv"
+	for workload in market-data cpu-intensive io-intensive; do
+		printf '%s\t%s\n' "$row" "$workload" >>"$tmp/hist-groups.tsv"
+		row=$((row + 1))
+		for ipc in shm unix net; do
+			for role in consumer producer; do
+				run=$workload-$ipc-$role
+				if ! has_calls "$results/$run.json"; then
+					skip "$out" "$run (no system calls recorded)"
+					continue
+				fi
+
+				# Columns: row, start, end, bucket (1-5), in %
+				jq -rs --argjson row "$row" '
+					map(.syscall_duration_histogram)
+					| transpose | map(add)
+					| add as $n | map(100 * . / $n) | . as $h
+					| range(5) | select($h[.] > 0)
+					| [$row, ($h[:.] | add // 0), ($h[:. + 1] | add), . + 1]
+					| @tsv
+				' "$results/$run.json" >>"$tmp/hist.tsv"
+				printf '%s\t%s %s\t%s\n' "$row" "$ipc" "$role" \
+					"$(jq -s 'map(.syscall_count) | add' "$results/$run.json")" \
+					>>"$tmp/hist-rows.tsv"
+				row=$((row + 1))
+			done
+		done
+	done
+	[ -s "$tmp/hist.tsv" ] || return 0
+
+	draw "$out" 760 $((130 + 23 * row)) <<-'EOF'
+		color(b) = word("#84b9f3 #519ced #257de0 #1b64be #0e3d7e", b)
+		buckets = "'< 10 us' '< 100 us' '< 1 ms' '< 10 ms' '>= 10 ms'"
+		stats dir."hist-rows.tsv" using 1 name "R" nooutput
+		set title "How long the system calls take (share of the calls of each program)"
+		set ytics textcolor rgb ink
+		set yrange [R_max + 0.6:-0.6]
+		# Labels outside the range are not drawn, so leave room for the counts.
+		set xrange [0:120]
+		set xtics 0, 20, 100
+		set format x "%g%%"
+		set grid xtics lt 1 lc rgb grid lw 0.5
+		plot for [b = 1:5] dir."hist.tsv" using \
+			($4 == b ? ($2 + $3) / 2 : NaN):1:2:3:($1 - 0.32):($1 + 0.32) \
+			with boxxyerror lc rgb color(b) title word(buckets, b), \
+			dir."hist-rows.tsv" using (101.5):1:(sprintf("%d calls", $3)):ytic(2) \
+			with labels left textcolor rgb muted notitle, \
+			dir."hist-groups.tsv" using (0):1:2 \
+			with labels left textcolor rgb ink font ",12" notitle
+	EOF
+}
+
+plot_calls_vs_time
+plot_syscall_time
+plot_histogram
