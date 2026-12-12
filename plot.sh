@@ -10,6 +10,8 @@
 #         plots/competitor.png     experiments/competitor.sh: the median run of each
 #                                  condition
 #         plots/bursts.png         experiments/bursts.sh: latency of each update
+#         plots/hang.png           experiments/hang.sh: the last 30 seconds of the
+#                                  process that hung
 #
 # Missing or unusable result files are skipped with a message.
 
@@ -408,9 +410,52 @@ plot_bursts() {
 	EOF
 }
 
+# Chart 7: the states of the process that hung, second by second.
+plot_hang() {
+	local out=hang.png file=$results/experiments/hang.json calls
+
+	[ -f "$file" ] || {
+		skip "$out" "no results from experiments/hang.sh"
+		return 0
+	}
+
+	# Columns: second, kind (1-3), start, end, in %
+	jq -rs 'to_entries | .[-30:][] | (.key + 1) as $second | .value
+		| [.on_cpu_ms, .runnable_delay_ms, .blocked_ms]
+		| add as $ms | map(100 * . / $ms) | . as $t
+		| range(3) | select($t[.] > 0)
+		| [$second, . + 1, ($t[:.] | add // 0), ($t[:. + 1] | add)] | @tsv
+	' "$file" >"$tmp/hang.tsv"
+	calls=$(jq -s '.[-30:] | map(.syscall_count) | add' "$file")
+
+	{
+		echo "calls = $calls"
+		cat <<-'EOF'
+			# The same colors as in time.png.
+			file = dir."hang.tsv"
+			color(k) = word("#404040 #b5179e #f47230", k)
+			kinds = "'on-CPU' 'waiting for a CPU' 'blocked: futex'"
+			stats file using 1 name "S" nooutput
+			set title "The hang in cpu-intensive shm, second by second"
+			set xlabel sprintf("Second of the capture (system calls in all %d seconds: %d)", \
+				S_max - S_min + 1, calls) textcolor rgb muted offset 0,0.5
+			set xrange [S_min - 0.6:S_max + 0.6]
+			set xtics 5
+			set yrange [0:100]
+			set ytics 0, 25, 100
+			set format y "%g%%"
+			set grid ytics lt 1 lc rgb grid lw 0.5
+			plot for [k = 1:3] file using \
+				($2 == k ? $1 : NaN):3:($1 - 0.45):($1 + 0.45):3:4 \
+				with boxxyerror lc rgb color(k) title word(kinds, k)
+		EOF
+	} | draw "$out" 760 300
+}
+
 plot_calls_vs_time
 plot_syscall_time
 plot_histogram
 plot_time
 plot_competitor
 plot_bursts
+plot_hang
