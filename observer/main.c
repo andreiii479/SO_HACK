@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #include <linux/types.h>
 #include <bpf/libbpf.h>
 
@@ -13,6 +14,12 @@
 #include "observer.skel.h"
 
 #define SAMPLE_INTERVAL_SEC 1
+
+/* Indexed by syscall number; generated from the system headers. */
+static const char *const syscall_names[SYSCALL_SLOTS] = {
+#include "syscall_names.inc"
+	[SYSCALL_OTHER] = "other",
+};
 
 static volatile sig_atomic_t stopping;
 
@@ -36,10 +43,34 @@ static int parse_pid(const char *str, pid_t *pid)
 	return 0;
 }
 
+static void entry_add(struct syscall_entry *dst,
+		      const struct syscall_entry *src)
+{
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->duration_hist[b] += src->duration_hist[b];
+
+	dst->total_ns += src->total_ns;
+	dst->errors += src->errors;
+}
+
+static void entry_sub(struct syscall_entry *dst,
+		      const struct syscall_entry *src)
+{
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->duration_hist[b] -= src->duration_hist[b];
+
+	dst->total_ns -= src->total_ns;
+	dst->errors -= src->errors;
+}
+
 static void stats_add(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
-	int b;
+	int b, nr;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] += src->duration_hist[b];
@@ -47,13 +78,16 @@ static void stats_add(struct syscall_stats *dst,
 	dst->errors += src->errors;
 	dst->unmatched_exits += src->unmatched_exits;
 	dst->start_failures += src->start_failures;
+
+	for (nr = 0; nr < SYSCALL_SLOTS; nr++)
+		entry_add(&dst->by_syscall[nr], &src->by_syscall[nr]);
 }
 
 static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
-	int b;
+	int b, nr;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] -= src->duration_hist[b];
@@ -61,6 +95,9 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->errors -= src->errors;
 	dst->unmatched_exits -= src->unmatched_exits;
 	dst->start_failures -= src->start_failures;
+
+	for (nr = 0; nr < SYSCALL_SLOTS; nr++)
+		entry_sub(&dst->by_syscall[nr], &src->by_syscall[nr]);
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -86,26 +123,72 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s)
+static unsigned long long hist_count(const __u64 *hist)
 {
 	unsigned long long calls = 0;
 	int b;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		calls += s->duration_hist[b];
+		calls += hist[b];
 
+	return calls;
+}
+
+static void print_hist(const __u64 *hist)
+{
+	int b;
+
+	printf("[");
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		printf("%s%llu", b ? "," : "", (unsigned long long)hist[b]);
+	printf("]");
+}
+
+/* Print the syscalls used in this interval as {"name":{...},...}. */
+static void print_by_syscall(const struct syscall_entry *entries)
+{
+	const char *sep = "";
+	int nr;
+
+	printf("{");
+	for (nr = 0; nr < SYSCALL_SLOTS; nr++) {
+		const struct syscall_entry *e = &entries[nr];
+		unsigned long long calls = hist_count(e->duration_hist);
+
+		if (!calls)
+			continue;
+
+		/* The kernel may be newer than the headers we built with. */
+		if (syscall_names[nr])
+			printf("%s\"%s\":", sep, syscall_names[nr]);
+		else
+			printf("%s\"syscall_%d\":", sep, nr);
+
+		printf("{\"count\":%llu,\"errors\":%llu,\"total_us\":%llu",
+		       calls, (unsigned long long)e->errors,
+		       (unsigned long long)e->total_ns / 1000);
+		printf(",\"duration_histogram\":");
+		print_hist(e->duration_hist);
+		printf("}");
+		sep = ",";
+	}
+	printf("}");
+}
+
+static void print_sample(pid_t pid, const struct syscall_stats *s)
+{
 	printf("{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL), pid);
-	printf(",\"syscall_count\":%llu", calls);
+	printf(",\"syscall_count\":%llu", hist_count(s->duration_hist));
 	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
 	printf(",\"unmatched_exits\":%llu",
 		   (unsigned long long)s->unmatched_exits);
 	printf(",\"start_failures\":%llu",
 		   (unsigned long long)s->start_failures);
-	printf(",\"syscall_duration_histogram\":[");
-	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-			   (unsigned long long)s->duration_hist[b]);
-	printf("]}\n");
+	printf(",\"syscall_duration_histogram\":");
+	print_hist(s->duration_hist);
+	printf(",\"syscalls\":");
+	print_by_syscall(s->by_syscall);
+	printf("}\n");
 	fflush(stdout);
 }
 
