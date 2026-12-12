@@ -97,6 +97,9 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	if (!s)
 		return 0;
 
+	if (ctx->ret < 0)
+		s->errors++;
+
 	start = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
 	if (!start) {
 		s->unmatched_exits++;
@@ -107,8 +110,6 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 
 	s->duration_hist[duration_bucket(duration)]++;
-	if (ctx->ret < 0)
-		s->errors++;
 
 	return 0;
 }
