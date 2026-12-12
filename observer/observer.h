@@ -33,4 +33,35 @@ struct syscall_stats {
 	struct syscall_entry by_syscall[SYSCALL_SLOTS];
 };
 
+/*
+ * What a thread can be blocked in: a system call (same slots as above), or one
+ * of these two.
+ */
+#define BLOCKED_NO_SYSCALL SYSCALL_SLOTS
+#define BLOCKED_STOPPED (SYSCALL_SLOTS + 1)
+#define BLOCKED_SLOTS (SYSCALL_SLOTS + 2)
+
+enum thread_state {
+	THREAD_NEW, /* nothing known yet */
+	THREAD_ON_CPU,
+	THREAD_RUNNABLE, /* ready, but waiting for a CPU */
+	THREAD_BLOCKED,
+	THREAD_EXITED,
+};
+
+/* Where the time went. Only states that have ended are included. */
+struct time_stats {
+	__u64 on_cpu_ns;
+	__u64 runnable_ns;
+	__u64 blocked_ns[BLOCKED_SLOTS];
+	__u64 context_switches;
+};
+
+struct thread_time {
+	__u32 state; /* enum thread_state */
+	__u32 blocked_slot; /* only for THREAD_BLOCKED */
+	__u64 since; /* when the current state began, ns */
+	struct time_stats times;
+};
+
 #endif /* OBSERVER_H */
